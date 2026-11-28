@@ -75,7 +75,10 @@ pub enum RotTarget {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Op {
-    Unimplemented { prefix: Option<u8>, opcode: u8 },
+    /// An opcode this emulator does not implement. The decoder carries the
+    /// instruction's start address so the loud failure (see ops::execute)
+    /// can name where in the guest's code it happened.
+    Unimplemented { prefix: Option<u8>, opcode: u8, at: u16 },
     Nop,
     Halt,
     Di,
@@ -176,6 +179,19 @@ pub enum Op {
     Cpir,
     Cpd,
     Cpdr,
+    Ini,
+    Ind,
+    Outi,
+    Outd,
+    Inir,
+    Indr,
+    Otir,
+    Otdr,
+    /// ED 70, undocumented on the NMOS Z80: IN F,(C) — the flags take the
+    /// port value's S/Z/parity like IN r,(C), but A is untouched.
+    InFC,
+    /// ED 71, undocumented on the NMOS Z80: OUT (C),0 — outputs zero.
+    OutC0,
 
     // base IO
     InAN(u8),
@@ -231,7 +247,7 @@ pub fn assembly(op: &Op) -> String {
     }
 
     match op {
-        Op::Unimplemented { prefix, opcode } => match prefix {
+        Op::Unimplemented { prefix, opcode, .. } => match prefix {
             Some(p) => format!("UNIMPLEMENTED {:02X} {:02X}", p, opcode),
             None => format!("UNIMPLEMENTED {:02X}", opcode),
         },
@@ -326,6 +342,16 @@ pub fn assembly(op: &Op) -> String {
         Op::Cpir => "CPIR".to_string(),
         Op::Cpd => "CPD".to_string(),
         Op::Cpdr => "CPDR".to_string(),
+        Op::Ini => "INI".to_string(),
+        Op::Ind => "IND".to_string(),
+        Op::Outi => "OUTI".to_string(),
+        Op::Outd => "OUTD".to_string(),
+        Op::Inir => "INIR".to_string(),
+        Op::Indr => "INDR".to_string(),
+        Op::Otir => "OTIR".to_string(),
+        Op::Otdr => "OTDR".to_string(),
+        Op::InFC => "IN F,(C)".to_string(),
+        Op::OutC0 => "OUT (C),0".to_string(),
 
         Op::InAN(n) => format!("IN A,({:02X})", n),
         Op::OutAN(n) => format!("OUT ({:02X}),A", n),

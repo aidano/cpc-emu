@@ -10,6 +10,7 @@ use std::time::{self, SystemTime};
 use crate::memory::{Memory, Registers, AddressBus, DataBus};
 use crate::instruction_set::{self, Op};
 use crate::video::GateArray;
+use crate::video::canvas::Video;
 use crate::audio::AudioProducer;
 use crate::dsk::Dsk;
 use crate::devices::{crtc::Crtc, fdc::Fdc, keyboard::Keyboard, ppi::Ppi, psg::Psg};
@@ -66,6 +67,15 @@ pub struct RuntimeComponents {
     /// firmware keys its keyboard scan to this event, so a rate other than
     /// the frame rate breaks the input machinery's cadence.
     pub frame_fly_fires: u32,
+    /// The double-buffered video canvas, painted scanline by scanline as
+    /// the CRTC advances, so raster-effect games (mid-frame mode/palette/
+    /// base programming, just-in-time sprite draws) appear as the beam
+    /// produced them.
+    pub video: Video,
+    /// Diagnostic ring of recent I/O port writes (PC, port, value,
+    /// raster line) — the chip-select trail a raster game leaves is
+    /// visible here.
+    pub io_log: Vec<(u16, u16, u8, u32)>,
 }
 
 impl RuntimeComponents {
@@ -80,7 +90,10 @@ impl RuntimeComponents {
         let crtc = Crtc::default();
         let keyboard = Keyboard::default();
         let fdc = Fdc::default();
-        RuntimeComponents { mem, registers, address_bus, data_bus, gate_array, ppi, psg, crtc, keyboard, fdc, cycles_since_irq: 0, lines_since_irq: 0, interrupts_ack: 0, last_im2_target: 0, frame_fly_fires: 0 }
+        // The drawing canvas starts sized to the CRTC's initial latch.
+        let mut video = Video::default();
+        video.begin_frame(crtc.latched);
+        RuntimeComponents { mem, registers, address_bus, data_bus, gate_array, ppi, psg, crtc, keyboard, fdc, cycles_since_irq: 0, lines_since_irq: 0, interrupts_ack: 0, last_im2_target: 0, frame_fly_fires: 0, video, io_log: Vec::new() }
     }
 
     /// Routes an OUT to the right device. Decode follows the hardware: chips
@@ -110,8 +123,14 @@ impl RuntimeComponents {
         // CRTC: register select (0xBCxx) and data write (0xBDxx).
         if high & 0x40 == 0 {
             match high & 3 {
-                0 => self.crtc.reg_select = value,
-                1 => self.crtc.write_register(value),
+                0 => {
+                    self.crtc.reg_select = value;
+                    self.log_io(port, value);
+                }
+                1 => {
+                    self.crtc.write_register(value);
+                    self.log_io(port, value);
+                }
                 _ => {}
             }
         }
@@ -134,6 +153,16 @@ impl RuntimeComponents {
         if high & 0x08 == 0 {
             self.ppi.write(high & 3, value, &mut self.psg);
         }
+    }
+
+    /// Routes an IN from the right device.
+    /// Diagnostic ring: I/O port writes with the writing PC and the CRTC's
+    /// raster position.
+    fn log_io(&mut self, port: u16, value: u8) {
+        if self.io_log.len() >= 8192 {
+            self.io_log.remove(0);
+        }
+        self.io_log.push((self.registers.pc.get(), port, value, self.crtc.raster_line()));
     }
 
     /// Routes an IN from the right device.
@@ -440,6 +469,32 @@ impl Runtime {
     fn advance_time(&mut self, cycles: u32) {
         self.components.cycles_since_irq += cycles;
         let lines = self.components.crtc.advance(cycles);
+        // Paint the scanline that just ended onto the drawing canvas, from
+        // live memory with the state in force — then, if this was the
+        // frame's last line, swap the canvases for the new frame.
+        if let Some(line) = self.components.crtc.ended_line.take() {
+            let (mem, ga, video) = (
+                &self.components.mem,
+                &self.components.gate_array,
+                &mut self.components.video,
+            );
+            video.render_line(
+                line.line_index,
+                line.char_row,
+                line.raster_line,
+                line.vdisp,
+                mem,
+                ga,
+                line.page,
+                line.base_word,
+                line.r1,
+            );
+        }
+        if self.components.crtc.frame_start_flag {
+            self.components.crtc.frame_start_flag = false;
+            let geometry = self.components.crtc.latched;
+            self.components.video.begin_frame(geometry);
+        }
         self.components.lines_since_irq += lines;
         if self.components.crtc.take_vsync_start() {
             self.components.gate_array.vsync_wait = 2;
@@ -537,7 +592,7 @@ impl Runtime {
 mod tests {
     use super::{Runtime, RuntimeComponents, IRQ_PERIOD};
     use crate::instruction_set::{decode, ops, assembly, Op};
-    use crate::memory::{AddressBus, DataBus, Memory, Registers};
+    use crate::memory::{AddressBus, DataBus, FlagsRegister, Memory, Registers, R16, R8};
 
     pub fn runtime() -> Runtime {
         Runtime::default()
@@ -1073,5 +1128,181 @@ mod tests {
         // The OS ROM image itself survives, and the reset paging state has
         // it paged back in (the state the boot firmware starts from).
         assert_eq!(rt.components.mem.read(0x0000), 0x00);
+    }
+
+    // ---- ED block-IO family (INI/IND/OUTI/OUTD + repeat forms) ----
+
+    /// A key detail of this family: B *is* the port's high byte, so an IN
+    /// with a large B reads a port like 0xF4xx. With the PPI/PSG latched to
+    /// the keyboard row (the firmware's scan protocol), port 0xF4xx returns
+    /// the matrix row — 0xFF with no keys pressed. C=0x7C keeps the k-quirk
+    /// arithmetic easy to follow.
+    fn psg_keyboard_port_setup(rt: &mut Runtime) {
+        rt.components.port_out(0xF700, 0x80); // all ports output
+        rt.components.port_out(0xF600, 0xC0); // PSG latch-address mode
+        rt.components.port_out(0xF400, 14);   // select PSG register 14
+        rt.components.port_out(0xF700, 0x92); // port A input, port C output
+        rt.components.port_out(0xF600, 0x47); // PSG read mode, matrix line 7
+    }
+
+    #[test]
+    fn test_ini_moves_the_port_byte_into_memory() {
+        let mut rt = runtime();
+        psg_keyboard_port_setup(&mut rt);
+        rt.components.registers.set16(R16::BC, 0xF47C);
+        rt.components.registers.set16(R16::HL, 0x8000);
+        rt.components.mem.write(0x8000, 0x42);
+
+        let cycles = step_bytes(&mut rt, &[0xED, 0xA2]);
+
+        assert_eq!(cycles, 16);
+        assert_eq!(rt.components.mem.read(0x8000), 0xFF, "the keyboard row's byte lands in memory");
+        assert_eq!(rt.components.registers.get8(R8::B), 0xF3);
+        assert_eq!(rt.components.registers.get16(R16::HL), 0x8001);
+        let f = rt.components.registers.f.get();
+        assert_eq!(f & FlagsRegister::ZERO, 0, "B is 0xF3, not zero");
+        assert_eq!(f & FlagsRegister::SIGN, FlagsRegister::SIGN, "S from B = 0xF3");
+        assert_eq!(f & FlagsRegister::HALF_CARRY, FlagsRegister::HALF_CARRY,
+            "k = (C+1)+data = 0x7D + 0xFF = 0x17C overflows bit 8");
+        assert_eq!(f & FlagsRegister::CARRY, FlagsRegister::CARRY, "H and C are set together");
+        assert_eq!(f & FlagsRegister::ADD_SUBTRACT, FlagsRegister::ADD_SUBTRACT,
+            "N copies the data's bit 7 (0xFF), like the real silicon");
+        assert_eq!(f & FlagsRegister::PARITY_OVERFLOW, FlagsRegister::PARITY_OVERFLOW,
+            "parity quirk: 0 ^ 1 ^ 1 ^ 1 = 1 for B=0xF3, C=0x7C, data=0xFF");
+    }
+
+    #[test]
+    fn test_ind_decrements_hl_and_uses_c_minus_one_for_the_quirk() {
+        let mut rt = runtime();
+        psg_keyboard_port_setup(&mut rt);
+        rt.components.registers.set16(R16::BC, 0xF47C);
+        rt.components.registers.set16(R16::HL, 0x8000);
+        rt.components.mem.write(0x8000, 0x42);
+
+        let cycles = step_bytes(&mut rt, &[0xED, 0xAA]);
+
+        assert_eq!(cycles, 16);
+        assert_eq!(rt.components.mem.read(0x8000), 0xFF);
+        assert_eq!(rt.components.registers.get8(R8::B), 0xF3);
+        assert_eq!(rt.components.registers.get16(R16::HL), 0x7FFF, "IND walks HL backwards");
+        let f = rt.components.registers.f.get();
+        assert_eq!(f & FlagsRegister::HALF_CARRY, FlagsRegister::HALF_CARRY,
+            "k = (C-1)+data = 0x7B + 0xFF = 0x17A overflows bit 8");
+        assert_eq!(f & FlagsRegister::PARITY_OVERFLOW, FlagsRegister::PARITY_OVERFLOW,
+            "decrement family's parity table folds to 1 here");
+    }
+
+    #[test]
+    fn test_outi_writes_the_port_with_the_decremented_b_on_the_bus() {
+        let mut rt = runtime();
+        // B decrements BEFORE the write, so the bus address is 0xBC00 (the
+        // CRTC register-select port), not 0xBD00.
+        rt.components.registers.set16(R16::BC, 0xBD00);
+        rt.components.registers.set16(R16::HL, 0x8000);
+        rt.components.mem.write(0x8000, 0x31);
+
+        let cycles = step_bytes(&mut rt, &[0xED, 0xA3]);
+
+        assert_eq!(cycles, 16);
+        assert_eq!(rt.components.crtc.reg_select, 0x31,
+            "the memory byte reaches the CRTC with B already decremented");
+        assert_eq!(rt.components.registers.get8(R8::B), 0xBC);
+        assert_eq!(rt.components.registers.get16(R16::HL), 0x8001);
+        let f = rt.components.registers.f.get();
+        assert_eq!(f & FlagsRegister::SIGN, FlagsRegister::SIGN, "S from B = 0xBC");
+        assert_eq!(f & FlagsRegister::FLAG_X1, FlagsRegister::FLAG_X1, "undocumented bit 5 from B");
+        assert_eq!(f & FlagsRegister::FLAG_X2, FlagsRegister::FLAG_X2, "undocumented bit 3 from B");
+        assert_eq!(f & FlagsRegister::ZERO, 0);
+        assert_eq!(f & FlagsRegister::ADD_SUBTRACT, 0, "N copies the data's bit 7 (0x31 has none)");
+        assert_eq!(f & FlagsRegister::HALF_CARRY, 0, "k = (C+1)+data = 0x01 + 0x31 = 0x32");
+        assert_eq!(f & FlagsRegister::CARRY, 0, "no bit-8 overflow in k");
+        assert_eq!(f & FlagsRegister::PARITY_OVERFLOW, 0, "parity quirk folds to 0 here");
+    }
+
+    #[test]
+    fn test_outd_hits_the_gate_array_with_decremented_b() {
+        let mut rt = runtime();
+        // B decrements 0x80 -> 0x7F, so the bus port is 0x7F00 (gate array).
+        // Value 0x94 selects the mode/ROM-control register with bit 2 set:
+        // lower ROM paging disabled. The "before" state is preset on the
+        // gate array itself (the CPU path keeps RAM so the instruction
+        // bytes stay executable).
+        rt.components.gate_array.lower_rom_enabled = true;
+        rt.components.registers.set16(R16::BC, 0x8000);
+        rt.components.registers.set16(R16::HL, 0x8000);
+        rt.components.mem.write(0x8000, 0x94);
+
+        let cycles = step_bytes(&mut rt, &[0xED, 0xAB]);
+
+        assert_eq!(cycles, 16);
+        assert!(!rt.components.gate_array.lower_rom_enabled, "the gate array saw the OUTD's byte");
+        assert!(!rt.components.mem.lower_rom_enabled, "the runtime mirrors the gate array state");
+        assert_eq!(rt.components.registers.get8(R8::B), 0x7F);
+        assert_eq!(rt.components.registers.get16(R16::HL), 0x7FFF, "OUTD walks HL backwards");
+        let f = rt.components.registers.f.get();
+        assert_eq!(f & FlagsRegister::SIGN, 0, "S from B = 0x7F: clear");
+        assert_eq!(f & FlagsRegister::HALF_CARRY, FlagsRegister::HALF_CARRY,
+            "k = (C-1)+data = 0xFF + 0x94 = 0x193 overflows bit 8");
+        assert_eq!(f & FlagsRegister::CARRY, FlagsRegister::CARRY);
+        assert_eq!(f & FlagsRegister::ADD_SUBTRACT, FlagsRegister::ADD_SUBTRACT);
+        assert_eq!(f & FlagsRegister::PARITY_OVERFLOW, FlagsRegister::PARITY_OVERFLOW,
+            "parity quirk: 0 ^ 0 ^ 0 ^ 1 = 1");
+    }
+
+    #[test]
+    fn test_otir_repeats_until_b_wraps_to_zero() {
+        let mut rt = runtime();
+        rt.components.registers.set16(R16::BC, 0x0300);
+        rt.components.registers.set8(R8::B, 3);
+        rt.components.registers.set16(R16::HL, 0x8000);
+        rt.components.mem.write(0x8000, 0x31);
+        rt.components.mem.write(0x8001, 0x32);
+        rt.components.mem.write(0x8002, 0x33);
+
+        let cycles = step_bytes(&mut rt, &[0xED, 0xB3]);
+
+        // Three iterations: 16 + 21 + 21.
+        assert_eq!(cycles, 58);
+        // The bus ports per iteration are 0x0200 (noop), 0x0100 (CRTC data
+        // write) and 0x0000 (CRTC register select) — the final register
+        // select carries the last byte.
+        assert_eq!(rt.components.crtc.reg_select, 0x33);
+        assert_eq!(rt.components.registers.get8(R8::B), 0);
+        assert_eq!(rt.components.registers.get16(R16::HL), 0x8003);
+        let f = rt.components.registers.f.get();
+        assert_eq!(f & FlagsRegister::ZERO, FlagsRegister::ZERO);
+    }
+
+    #[test]
+    fn test_undocumented_ed70_ed71() {
+        // ED 70 = IN F,(C): the port value drives the flags, A is untouched.
+        let mut rt = runtime();
+        rt.components.registers.set16(R16::BC, 0xE87C);
+        rt.components.registers.a.set(0x42);
+        rt.components.registers.f.set(FlagsRegister::CARRY);
+
+        let cycles = step_bytes(&mut rt, &[0xED, 0x70]);
+
+        assert_eq!(cycles, 12);
+        assert_eq!(rt.components.registers.a.get(), 0x42, "A is untouched");
+        let f = rt.components.registers.f.get();
+        assert_eq!(f & FlagsRegister::CARRY, FlagsRegister::CARRY, "carry is preserved");
+        assert_eq!(f & FlagsRegister::SIGN, FlagsRegister::SIGN, "S from the 0xFF port value");
+        assert_eq!(f & FlagsRegister::ZERO, 0);
+        assert_eq!(f & FlagsRegister::PARITY_OVERFLOW, FlagsRegister::PARITY_OVERFLOW,
+            "0xFF has even parity");
+        assert_eq!(f & FlagsRegister::HALF_CARRY, 0, "H clears, like IN r,(C)");
+        assert_eq!(f & FlagsRegister::ADD_SUBTRACT, 0, "N clears, like IN r,(C)");
+
+        // ED 71 = OUT (C),0: the port sees a zero byte, B is not touched.
+        let mut rt = runtime();
+        rt.components.crtc.reg_select = 0x77;
+        rt.components.registers.set16(R16::BC, 0xBC42);
+
+        let cycles = step_bytes(&mut rt, &[0xED, 0x71]);
+
+        assert_eq!(cycles, 12);
+        assert_eq!(rt.components.crtc.reg_select, 0, "OUT (C),0 sent the zero byte");
+        assert_eq!(rt.components.registers.get8(R8::B), 0xBC, "B is not decremented");
     }
 }

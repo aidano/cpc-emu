@@ -16,6 +16,21 @@ const RAM_CONFIGURATIONS: [[usize; 4]; 8] = [
     [0, 7, 2, 3],
 ];
 
+/// The 664/6128 OS ROMs are (c) 1985; the 464's is (c) 1984 and that machine
+/// has no internal disc interface. Used to decide whether a loaded OS+BASIC
+/// pair is a disc-machine image that deserves the automatic AMSDOS fit.
+pub const DISC_MACHINE_OS_MARKER: &[u8] = b"1985 Amstrad";
+
+/// True when the image is a 32K OS+BASIC pair whose OS half carries the
+/// (c) 1985 marker: a 664/6128-class machine that deserves the automatic
+/// AMSDOS fit into upper ROM socket 7 (the internal disc interface).
+pub fn is_disc_machine_os_rom(bytes: &[u8]) -> bool {
+    bytes.len() == 0x8000
+        && bytes[..0x4000]
+            .windows(DISC_MACHINE_OS_MARKER.len())
+            .any(|window| window == DISC_MACHINE_OS_MARKER)
+}
+
 pub struct Memory {
     /// Physical RAM: 8 x 16K blocks = 128K (6128).
     blocks: [[u8; 0x4000]; 8],
@@ -471,7 +486,7 @@ impl Registers {
 
 #[cfg(test)]
 mod tests {
-    use super::{Memory, StackPointer, Registers, R16};
+    use super::{is_disc_machine_os_rom, Memory, StackPointer, Registers, R16, DISC_MACHINE_OS_MARKER};
 
     #[test]
     fn test_stack_pointer() {
@@ -635,5 +650,29 @@ mod tests {
         mem.write(0x0100, 0x77);
         assert_eq!(mem.read(0x0100), 0xAA, "CPU read is lower-ROM-overlaid");
         assert_eq!(mem.read_video_ram(0x0100), 0x77);
+    }
+
+    /// A disc-machine image: place the (c) 1985 marker anywhere in the OS
+    /// half of a 32K image.
+    fn disc_machine_image(marker_at: usize) -> Vec<u8> {
+        let mut bytes = vec![0u8; 0x8000];
+        bytes[marker_at..marker_at + DISC_MACHINE_OS_MARKER.len()]
+            .copy_from_slice(DISC_MACHINE_OS_MARKER);
+        bytes
+    }
+
+    #[test]
+    fn test_disc_machine_detection() {
+        assert!(is_disc_machine_os_rom(&disc_machine_image(0x0000)));
+        assert!(is_disc_machine_os_rom(&disc_machine_image(0x4000 - 12)),
+            "the marker may end flush with the OS half");
+        // A 16K OS-only image (the 464) is never a disc machine, whatever
+        // it carries.
+        let mut short = disc_machine_image(0x1000);
+        short.truncate(0x4000);
+        assert!(!is_disc_machine_os_rom(&short));
+        // A 32K image without the marker is not either.
+        assert!(!is_disc_machine_os_rom(&vec![0u8; 0x8000]));
+        assert!(!is_disc_machine_os_rom(&[]));
     }
 }

@@ -28,6 +28,9 @@ impl<'a> Decoder<'a> {
 
 /// Decodes one instruction, advancing PC past all of its bytes.
 pub fn decode(mem: &Memory, pc: &mut ProgramCounter) -> Op {
+    // The instruction's start address: Unimplemented ops carry it so the
+    // failure log can point into the guest's code.
+    let start = pc.get();
     let mut d = Decoder { mem, pc };
     let mut index: Option<R16> = None;
 
@@ -48,8 +51,8 @@ pub fn decode(mem: &Memory, pc: &mut ProgramCounter) -> Op {
                 decode_cb(&mut d, Some(idx), Some(disp))
             }
         },
-        0xED => decode_ed(&mut d),
-        _ => decode_base(&mut d, opcode, index),
+        0xED => decode_ed(&mut d, start),
+        _ => decode_base(&mut d, opcode, index, start),
     }
 }
 
@@ -107,7 +110,7 @@ fn map_r16(code: u8, index: Option<R16>) -> R16 {
     }
 }
 
-fn decode_base(d: &mut Decoder, opcode: u8, index: Option<R16>) -> Op {
+fn decode_base(d: &mut Decoder, opcode: u8, index: Option<R16>, start: u16) -> Op {
     let idx = index.unwrap_or(R16::HL);
 
     match opcode {
@@ -223,13 +226,13 @@ fn decode_base(d: &mut Decoder, opcode: u8, index: Option<R16>) -> Op {
             }
         }
 
-        0xC0..=0xFF => decode_base_high(d, opcode, index),
+        0xC0..=0xFF => decode_base_high(d, opcode, index, start),
 
         _ => unreachable!(),
     }
 }
 
-fn decode_base_high(d: &mut Decoder, opcode: u8, index: Option<R16>) -> Op {
+fn decode_base_high(d: &mut Decoder, opcode: u8, index: Option<R16>, start: u16) -> Op {
     let cond_bits = (opcode >> 3) & 0x07;
     let idx = index.unwrap_or(R16::HL);
 
@@ -255,7 +258,7 @@ fn decode_base_high(d: &mut Decoder, opcode: u8, index: Option<R16>) -> Op {
         _ if opcode & 0xC7 == 0xC7 => Op::Rst(opcode & 0x38),
         _ if opcode & 0xC7 == 0xC6 => { let n = d.fetch8(); Op::AluN(AluOp::from_bits(cond_bits), n) }
 
-        _ => Op::Unimplemented { prefix: None, opcode },
+        _ => Op::Unimplemented { prefix: None, opcode, at: start },
     }
 }
 
@@ -284,7 +287,7 @@ fn decode_cb(d: &mut Decoder, index: Option<R16>, disp: Option<i8>) -> Op {
     }
 }
 
-fn decode_ed(d: &mut Decoder) -> Op {
+fn decode_ed(d: &mut Decoder, start: u16) -> Op {
     let opcode = d.fetch8();
 
     match opcode {
@@ -307,15 +310,23 @@ fn decode_ed(d: &mut Decoder) -> Op {
         0x4B | 0x5B | 0x6B | 0x7B => { let nn = d.fetch16(); Op::LdR16FromAddr(map_ed_pair((opcode >> 4) & 3), nn) }
 
         0x40..=0x7F => {
-            let code = (opcode >> 3) & 0x07;
-            if code == 6 {
-                return Op::Unimplemented { prefix: Some(0xED), opcode }; // ED 70/71
-            }
-            let r = map_r8(code, None);
-            if opcode & 0x01 == 0 {
-                Op::InR8C(r)
-            } else {
-                Op::OutCR8(r)
+            // ED 70/71 are the undocumented NMOS forms: IN F,(C) loads the
+            // flags from the port value (A untouched); OUT (C),0 writes
+            // zero. Real CPC silicon behaves this way. ED 72-77 have no
+            // meaning on any Z80 and stay loudly unimplemented.
+            match opcode {
+                0x70 => Op::InFC,
+                0x71 => Op::OutC0,
+                0x72..=0x77 => Op::Unimplemented { prefix: Some(0xED), opcode, at: start },
+                _ => {
+                    let code = (opcode >> 3) & 0x07;
+                    let r = map_r8(code, None);
+                    if opcode & 0x01 == 0 {
+                        Op::InR8C(r)
+                    } else {
+                        Op::OutCR8(r)
+                    }
+                }
             }
         }
 
@@ -337,11 +348,22 @@ fn decode_ed(d: &mut Decoder) -> Op {
                     (true, false) => Op::Cpd,
                     (true, true) => Op::Cpdr,
                 },
-                _ => Op::Unimplemented { prefix: Some(0xED), opcode }, // block IO
+                2 => match (decrement, repeat) {
+                    (false, false) => Op::Ini,
+                    (false, true) => Op::Inir,
+                    (true, false) => Op::Ind,
+                    (true, true) => Op::Indr,
+                },
+                _ => match (decrement, repeat) {
+                    (false, false) => Op::Outi,
+                    (false, true) => Op::Otir,
+                    (true, false) => Op::Outd,
+                    (true, true) => Op::Otdr,
+                },
             }
         }
 
-        _ => Op::Unimplemented { prefix: Some(0xED), opcode },
+        _ => Op::Unimplemented { prefix: Some(0xED), opcode, at: start },
     }
 }
 
@@ -440,6 +462,19 @@ mod tests {
         assert_eq!(decode_bytes(&[0xED, 0x49]), Op::OutCR8(R8::C));
         assert_eq!(decode_bytes(&[0xED, 0x5B, 0x00, 0x60]), Op::LdR16FromAddr(R16::DE, 0x6000));
         assert_eq!(decode_bytes(&[0xED, 0xB0]), Op::Ldir);
+        // The block-IO quadrant: kind 10 = IN, 11 = OUT; bit 3 = decrement,
+        // bit 4 = repeat. ED AB (OUTD) is what Gryzor's loader runs.
+        assert_eq!(decode_bytes(&[0xED, 0xA2]), Op::Ini);
+        assert_eq!(decode_bytes(&[0xED, 0xA3]), Op::Outi);
+        assert_eq!(decode_bytes(&[0xED, 0xAA]), Op::Ind);
+        assert_eq!(decode_bytes(&[0xED, 0xAB]), Op::Outd);
+        assert_eq!(decode_bytes(&[0xED, 0xB2]), Op::Inir);
+        assert_eq!(decode_bytes(&[0xED, 0xB3]), Op::Otir);
+        assert_eq!(decode_bytes(&[0xED, 0xBA]), Op::Indr);
+        assert_eq!(decode_bytes(&[0xED, 0xBB]), Op::Otdr);
+        // The undocumented NMOS forms.
+        assert_eq!(decode_bytes(&[0xED, 0x70]), Op::InFC);
+        assert_eq!(decode_bytes(&[0xED, 0x71]), Op::OutC0);
     }
 
     #[test]

@@ -1,0 +1,38 @@
+name: CpcApp
+options:
+  bundleIdPrefix: com.aidano
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+packages:
+  CpcEmu:
+    path: ../CpcEmu
+targets:
+  CpcApp:
+    type: application
+    platform: iOS
+    sources:
+      - path: CpcApp
+      - path: CpcApp/Resources
+        buildPhase: resources
+    dependencies:
+      - package: CpcEmu
+    info:
+      path: CpcApp/Info.plist
+      properties:
+        CFBundleDisplayName: CPC
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+    settings:
+      base:
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_VERSION: "5.0"
+        DEVELOPMENT_TEAM: ""
+        CODE_SIGN_STYLE: Automatic

@@ -65,25 +65,18 @@ struct Arguments {
     /// keyboard (cursor keys, Space, Return)
     #[clap(long)]
     no_joy_keys: bool,
+
+    /// Directory where Ctrl+S screenshots are written (default: /tmp)
+    #[clap(long, value_name = "DIR")]
+    screenshot_dir: Option<String>,
 }
 
-/// The 664/6128 OS ROMs are (c) 1985; the 464's is (c) 1984 and that machine
-/// has no internal disc interface. Used to decide whether a loaded OS+BASIC
-/// pair is a disc-machine image that deserves the automatic AMSDOS fit.
-const DISC_MACHINE_OS_MARKER: &[u8] = b"1985 Amstrad";
-
 /// Returns the AMSDOS image to auto-fit when the main ROM is a 664/6128-class
-/// OS+BASIC pair (32K whose OS half carries the (c) 1985 marker) and an
-/// `amsdos.rom` image sits in the same directory: the real machines carry
-/// AMSDOS as a third, separate ROM in upper ROM socket 7.
+/// OS+BASIC pair (see `memory::is_disc_machine_os_rom`) and an `amsdos.rom`
+/// image sits in the same directory: the real machines carry AMSDOS as a
+/// third, separate ROM in upper ROM socket 7.
 fn bundled_amsdos(main_rom: &[u8], main_rom_path: &str) -> Option<(Vec<u8>, PathBuf)> {
-    if main_rom.len() != 0x8000 {
-        return None;
-    }
-    if !main_rom[..0x4000]
-        .windows(DISC_MACHINE_OS_MARKER.len())
-        .any(|window| window == DISC_MACHINE_OS_MARKER)
-    {
+    if !cpc_emu::memory::is_disc_machine_os_rom(main_rom) {
         return None;
     }
     let path = Path::new(main_rom_path)
@@ -110,7 +103,7 @@ fn run_terminal(
     joy_keys: bool,
 ) {
     // The emulation runs in its own thread; this loop only presents frames.
-    let mailbox = Arc::new(cpc_emu::host::FrameMailbox::new(640, 400));
+    let mailbox = Arc::new(cpc_emu::host::FrameMailbox::new(768, 242));
     // Terminal mode has no keyboard input path: the sender is dropped and
     // the emulation thread just sees a closed channel. The pad still
     // works — the poller publishes to the shared state and the emulation
@@ -130,7 +123,7 @@ fn run_terminal(
         joy_keys,
     );
     let mut sink = video::terminal::TerminalSink::new(scale);
-    let mut display = video::Frame::new(640, 400);
+    let mut display = video::Frame::new(768, 242);
     loop {
         if mailbox.read_latest(&mut display) {
             sink.present(&display);
@@ -148,8 +141,9 @@ fn run_slint(
     font: Option<cpc_emu::memory_browser::CpcFont>,
     joy: Option<Arc<JoyInputs>>,
     joy_keys: bool,
+    screenshot_dir: PathBuf,
 ) -> Result<(), slint::PlatformError> {
-    video::slint_backend::run(runtime, audio_out, mute, paused, font, joy, joy_keys)
+    video::slint_backend::run(runtime, audio_out, mute, paused, font, joy, joy_keys, screenshot_dir)
 }
 
 /// Starts the live audio output stream. The stream stays open even when
@@ -313,8 +307,21 @@ fn main() -> io::Result<()> {
             // (16K or 32K images both do); a missing block falls back to
             // the host font inside the browser window.
             let font = cpc_emu::memory_browser::CpcFont::from_os_rom(&buffer);
-            run_slint(runtime, audio_out, mute_flag, paused_flag, font, joy, !args.no_joy_keys)
-                .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
+            let screenshot_dir = args
+                .screenshot_dir
+                .map(PathBuf::from)
+                .unwrap_or_else(cpc_emu::video::screenshot::default_dir);
+            run_slint(
+                runtime,
+                audio_out,
+                mute_flag,
+                paused_flag,
+                font,
+                joy,
+                !args.no_joy_keys,
+                screenshot_dir,
+            )
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
         }
         _ => {
             if args.display == "slint" {

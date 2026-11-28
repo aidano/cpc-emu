@@ -2,11 +2,58 @@
 // 4 T-cycles per character, (R0+1) characters per scanline, (R9+1) scanlines
 // per character row and (R4+1) rows per frame; the VSYNC output is asserted
 // on character row R7 for the R3 high-nibble width in scanlines (0 => 16).
-// The renderer reads the register file; the gate array consumes scanline
-// edges for its 52-line interrupt counter.
+// The renderer reads the latched frame geometry; the gate array consumes
+// scanline edges for its 52-line interrupt counter.
 
 /// T-cycles per CRTC character: the CPC character clock is 1MHz at a 4MHz CPU.
 pub const CHAR_T: u32 = 4;
+
+use crate::video::GateArray;
+
+/// The frame-stable geometry the renderer addresses video with. Latched from
+/// the register file at each frame's first scanline (the real CRTC's
+/// requested-address behaviour): mid-frame writes to R12/R13 and the shape
+/// registers take effect at the next frame start, so a raster split that
+/// reprograms the screen base mid-frame never tears the running frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LatchedGeometry {
+    /// Characters per scanline total (R0+1) — the canvas width in chars.
+    pub chars_per_line: u32,
+    /// Character rows per frame (R4+1).
+    pub rows_per_frame: u32,
+    /// Scanlines per character row (R9+1).
+    pub lines_per_row: u32,
+    /// Video page (A15-A14) and word offset (A10-A1) of the screen base.
+    pub page: u16,
+    pub word_offset: u16,
+}
+
+impl Default for LatchedGeometry {
+    fn default() -> LatchedGeometry {
+        LatchedGeometry {
+            chars_per_line: 0,
+            rows_per_frame: 0,
+            lines_per_row: 1,
+            page: 0,
+            word_offset: 0,
+        }
+    }
+}
+
+/// The scanline that just ended, with everything the canvas needs to paint
+/// it: its position in the frame, whether the vertical window covered it,
+/// and the video parameters in force (the page and starting word offset of
+/// the line's fetch, and the displayed-character count).
+#[derive(Debug, Clone, Copy)]
+pub struct EndedLine {
+    pub line_index: u32,
+    pub char_row: u32,
+    pub raster_line: u32,
+    pub vdisp: bool,
+    pub page: u16,
+    pub base_word: u16,
+    pub r1: u32,
+}
 
 #[derive(Debug, Clone)]
 pub struct Crtc {
@@ -27,11 +74,29 @@ pub struct Crtc {
     /// Edge flag: VSYNC became active during the last advance. Consumed by
     /// the runtime (the gate array's 2-line-after-VSYNC rule keys off it).
     vsync_start_flag: bool,
+    /// Frame-stable geometry, latched at each frame's first scanline.
+    pub latched: LatchedGeometry,
+    /// Diagnostic ring of recent register writes (register, value) — the
+    /// trail a raster-effect game leaves in the CRTC.
+    pub writes: Vec<(u8, u8)>,
+    /// The scanline the last advance() ended, if it crossed a boundary.
+    /// Consumed by the runtime, which paints it onto the video canvas.
+    pub ended_line: Option<EndedLine>,
+    /// Set when the scanline that just ended was the frame's last: the next
+    /// scanline starts a new frame (the runtime swaps the video canvases).
+    pub frame_start_flag: bool,
+    /// The running MA counter's word offset at the current character row's
+    /// start: the previous rows' displayed characters, accumulated. While
+    /// the character row counter is 0 the UM6845R re-reads R12/R13 at every
+    /// scanline instead.
+    ma_row_start: u16,
+    /// Lines elapsed in the current frame (the canvas's y position).
+    line_index: u32,
 }
 
 impl Crtc {
     pub fn default() -> Crtc {
-        Crtc {
+        let mut crtc = Crtc {
             reg_select: 0,
             // Power-on screen base per the CPC firmware convention: R12 = 0x30
             // (video page bits 5-4 = 11 -> 0xC000-0xFFFF, word offset 0). The
@@ -57,7 +122,15 @@ impl Crtc {
             vsync_active: false,
             vsync_lines_left: 0,
             vsync_start_flag: false,
-        }
+            latched: LatchedGeometry::default(),
+            writes: Vec::new(),
+            ended_line: None,
+            frame_start_flag: false,
+            ma_row_start: 0,
+            line_index: 0,
+        };
+        crtc.latch();
+        crtc
     }
 
     fn chars_per_line(&self) -> u32 {
@@ -101,13 +174,33 @@ impl Crtc {
         self.chars_per_line() * CHAR_T - self.char_t
     }
 
+    /// Latches the frame geometry from the current register file. Called at
+    /// each frame's first scanline (and by tests that program registers
+    /// without running the CRTC).
+    pub fn latch(&mut self) {
+        let (page, offset) = self.video_origin();
+        self.latched = LatchedGeometry {
+            chars_per_line: self.chars_per_line(),
+            rows_per_frame: self.rows_per_frame(),
+            lines_per_row: self.lines_per_row(),
+            page,
+            word_offset: offset,
+        };
+        self.ma_row_start = offset;
+    }
+
     /// Advances the CRTC timing by `cycles` T-cycles. Returns the number of
     /// scanline boundaries crossed (the gate array counts one HSYNC falling
-    /// edge per scanline).
+    /// edge per scanline). At most one boundary is crossed per call on every
+    /// path (instructions are far shorter than a line; the halted path is
+    /// bounded to the line end). When a boundary is crossed, `ended_line`
+    /// carries the scanline that just finished — with the video parameters
+    /// the beam saw — and `frame_start_flag` marks a frame restart.
     pub fn advance(&mut self, cycles: u32) -> u32 {
         let htotal = self.chars_per_line();
         let mut remaining = cycles;
         let mut lines = 0u32;
+        self.ended_line = None;
         self.vsync_start_flag = false;
         while remaining > 0 {
             let step = remaining.min(htotal * CHAR_T - self.char_t);
@@ -115,15 +208,58 @@ impl Crtc {
             remaining -= step;
             if self.char_t >= htotal * CHAR_T {
                 self.char_t -= htotal * CHAR_T;
+                // The line that just ended, identified by its pre-increment
+                // counters: state mutated since the last boundary belongs
+                // to it, which is what the beam was showing.
+                let ended_row = self.char_row;
+                let ended_scanline = self.raster_line;
+                let ended_index = self.line_index;
                 self.char_col = 0;
                 lines += 1;
+                self.line_index += 1;
                 self.raster_line += 1;
+                let mut frame_restarts = false;
                 if self.raster_line >= self.lines_per_row() {
                     self.raster_line = 0;
                     self.char_row += 1;
                     if self.char_row >= self.rows_per_frame() {
                         self.char_row = 0;
+                        frame_restarts = true;
                     }
+                }
+                // The ended line's video parameters. While the char-row
+                // counter is 0, the UM6845R re-reads R12/R13 at every
+                // scanline (page bits included); later rows use the frame's
+                // latched page and the MA accumulated to their row start.
+                let (page, base_word) = if ended_row == 0 {
+                    (((u16::from(self.registers[12]) >> 4) & 3) << 14,
+                     ((u16::from(self.registers[12]) & 3) << 8) | u16::from(self.registers[13]))
+                } else {
+                    (self.latched.page, self.ma_row_start)
+                };
+                let r1 = self.display_chars();
+                self.ended_line = Some(EndedLine {
+                    line_index: ended_index,
+                    char_row: ended_row,
+                    raster_line: ended_scanline,
+                    vdisp: ended_row < self.display_rows(),
+                    page,
+                    base_word,
+                    r1,
+                });
+                // A char row ended with this boundary: the next row's MA
+                // starts where this row's display stopped.
+                if self.raster_line == 0 {
+                    self.ma_row_start = ((u32::from(base_word) + r1) & 0x3FF) as u16;
+                }
+                if frame_restarts {
+                    // The next scanline begins a new frame: the canvas pair
+                    // swaps, the fresh geometry is latched, and the running
+                    // MA restarts from the new screen base.
+                    self.latch();
+                    self.ma_row_start = self.latched.word_offset;
+                    self.line_index = 0;
+                    self.frame_start_flag = true;
                 }
                 // VSYNC starts when the vertical counter arrives at row R7
                 // and lasts `width` scanlines across row boundaries.
@@ -142,6 +278,11 @@ impl Crtc {
             }
         }
         lines
+    }
+
+    /// The live raster position: (character row, scanline within the row).
+    pub fn raster_line(&self) -> u32 {
+        self.char_row * self.lines_per_row() + self.raster_line
     }
 
     /// Consumes the VSYNC-start edge (true exactly once per frame).
@@ -183,6 +324,10 @@ impl Crtc {
                 _ => value,
             };
             self.registers[self.reg_select as usize] = masked;
+            self.writes.push((self.reg_select, masked));
+            if self.writes.len() > 8192 {
+                self.writes.remove(0);
+            }
         }
     }
 
@@ -334,5 +479,62 @@ mod tests {
     fn test_char_t_to_line_end() {
         let crtc = programmed_crtc();
         assert_eq!(crtc.t_to_line_end(), 64 * CHAR_T);
+    }
+
+    #[test]
+    fn test_geometry_latches_only_at_frame_start() {
+        // A mid-frame write to the screen base registers must not disturb
+        // the running frame: the latch only updates at the frame's first
+        // scanline, where the frame-start flag also fires.
+        let mut crtc = programmed_crtc();
+        for _ in 0..312 {
+            crtc.advance(256);
+        }
+        assert!(crtc.frame_start_flag, "the frame wrap sets the flag");
+        crtc.frame_start_flag = false;
+        assert_eq!(crtc.latched.page, 0xC000);
+
+        // Half a frame in, reprogram the screen base.
+        for _ in 0..156 {
+            crtc.frame_start_flag = false;
+            crtc.advance(256);
+        }
+        crtc.reg_select = 12;
+        crtc.write_register(0x10); // page bits -> 0x4000
+        crtc.reg_select = 13;
+        crtc.write_register(0x40);
+        assert_eq!(crtc.latched.page, 0xC000, "mid-frame write must not re-latch");
+        // Run to the frame's end: the wrap latches the new base.
+        for _ in 0..156 {
+            crtc.frame_start_flag = false;
+            crtc.advance(256);
+        }
+        assert_eq!(crtc.latched.page, 0x4000, "the new frame latches the new base");
+        assert!(crtc.frame_start_flag);
+    }
+
+    #[test]
+    fn test_ended_line_carries_video_parameters() {
+        // Per-scanline ended-line info: position, window membership, and
+        // the MA accumulated row base (r1 words per row from the screen
+        // base; row 0 re-reads R12/R13 live).
+        let mut crtc = programmed_crtc();
+        crtc.advance(256); // line 0 ends
+        let line = crtc.ended_line.expect("a boundary was crossed");
+        assert_eq!((line.line_index, line.char_row, line.raster_line), (0, 0, 0));
+        assert!(line.vdisp, "row 0 is inside R6 = 25");
+        assert_eq!((line.page, line.base_word), (0xC000, 0), "row 0 reads R12/R13 live");
+        assert_eq!(line.r1, 40);
+
+        // Advance to the end of row 1 (line 8's end boundary): its base is
+        // the MA accumulated over row 0's 40 characters.
+        for _ in 0..7 {
+            crtc.advance(256);
+            crtc.ended_line = None;
+        }
+        crtc.advance(256);
+        let line = crtc.ended_line.expect("a boundary was crossed");
+        assert_eq!((line.line_index, line.char_row, line.raster_line), (8, 1, 0));
+        assert_eq!(line.base_word, 40, "row 1 starts after row 0's 40 chars");
     }
 }

@@ -13,17 +13,14 @@ use std::time::{Duration, Instant};
 
 use log::debug;
 
+use crate::dsk::Dsk;
 use crate::devices::keyboard::Keyboard;
 use crate::joystick::JoyInputs;
 use crate::runtime::{CYCLES_PER_FRAME, Runtime};
-use crate::video::{Frame, renderer};
+use crate::video::Frame;
 
 /// The machine's display frame period: 50Hz.
 const FRAME_DURATION: Duration = Duration::from_millis(20);
-
-/// Display footprint every mode is normalised to (see `Frame::scaled_into`).
-const DISPLAY_WIDTH: u16 = 640;
-const DISPLAY_HEIGHT: u16 = 400;
 
 /// After a stall this long (debugger break, suspended process), restart the
 /// pacing schedule instead of emitting a burst of catch-up frames.
@@ -93,6 +90,10 @@ pub enum Input {
     Key { text: String, pressed: bool },
     /// Cold-reset the machine.
     Reset,
+    /// Swap the disc in drive 0 (None ejects). Applied at the next frame
+    /// boundary like every input; the FDC sees a freshly inserted (or
+    /// missing) disc from then on, like a physical disc change.
+    InsertDisk(Option<Dsk>),
     /// Debug memory browser: read `len` bytes of guest-visible memory
     /// (through the CPU's ROM/RAM banking view) from `address` and return
     /// them over `reply`. Serviced at the emulation thread's next frame
@@ -154,8 +155,7 @@ pub fn spawn_emu_thread(
     let handle = thread::Builder::new()
         .name("cpc-emu".into())
         .spawn(move || {
-            let mut machine_frame = Frame::new(1, 1);
-            let mut scaled = Frame::new(DISPLAY_WIDTH, DISPLAY_HEIGHT);
+            let mut present = Frame::new(1, 1);
             let mut next_deadline = Instant::now() + FRAME_DURATION;
             let mut diag_frame: u32 = 0;
             loop {
@@ -175,6 +175,7 @@ pub fn spawn_emu_thread(
                             }
                         }
                         Input::Reset => runtime.reset(),
+                        Input::InsertDisk(disk) => runtime.insert_disk(disk),
                         Input::ReadMemory { address, len, reply } => {
                             let bytes = (0..len)
                                 .map(|i| {
@@ -263,21 +264,11 @@ pub fn spawn_emu_thread(
                     // One machine frame; audio renders inside in ~5ms slices.
                     runtime.run_for_cycles(CYCLES_PER_FRAME);
 
-                    renderer::render_into(
-                        &runtime.components.mem,
-                        &runtime.components.gate_array,
-                        &runtime.components.crtc,
-                        &mut machine_frame,
-                    );
-                    // The CRTC's window (R1/R6) sizes the machine frame; scale
-                    // by integer factors, never below 1x: a window larger than
-                    // the display footprint crops instead of dividing by zero.
-                    machine_frame.scaled_into(
-                        (DISPLAY_WIDTH / machine_frame.width).max(1),
-                        (DISPLAY_HEIGHT / machine_frame.height).max(1),
-                        &mut scaled,
-                    );
-                    mailbox.publish(&scaled);
+                    // The canvas was painted scanline by scanline during
+                    // execution; present it cropped to the monitor's
+                    // visible picture (window plus border).
+                    runtime.components.video.present(&mut present);
+                    mailbox.publish(&present);
                 }
 
                 // Pace to the next frame deadline. A long stall restarts
@@ -388,7 +379,7 @@ mod tests {
         runtime.audio = Some(producer);
         runtime.components.psg.sample_rate = 44_100;
 
-        let mailbox = Arc::new(FrameMailbox::new(640, 400));
+        let mailbox = Arc::new(FrameMailbox::new(768, 242));
         let (_tx, rx) = mpsc::channel::<Input>();
         let _emu = spawn_emu_thread(
             runtime,
@@ -404,7 +395,7 @@ mod tests {
         // generous so a loaded host cannot flake the test, but a thread
         // that runs unpaced (or not at all) falls far outside them.
         let deadline = Instant::now() + Duration::from_millis(300);
-        let mut display = Frame::new(640, 400);
+        let mut display = Frame::new(768, 242);
         let mut got_frame = false;
         let mut total_samples = 0usize;
         let mut buf = [0f32; 4096];

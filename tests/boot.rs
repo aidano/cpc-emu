@@ -2,7 +2,7 @@
 // Run with: cargo test --test boot -- --ignored --nocapture
 
 use cpc_emu::runtime::{Runtime, IRQ_PERIOD};
-use cpc_emu::video::renderer;
+
 use cpc_emu::video::GateArray;
 
 /// Decodes the firmware's mode-1 text screen: each character cell is 8x8
@@ -80,7 +80,8 @@ fn boot_reaches_firmware_screen() {
 
     // Render the screen as braille-style art rows so the banner is visible
     // in test output.
-    let frame = renderer::render(&runtime.components.mem, ga, &runtime.components.crtc);
+    let mut frame = cpc_emu::video::Frame::new(1, 1);
+    runtime.components.video.present(&mut frame);
     for cell_y in 0..frame.height / 4 {
         let mut row = String::new();
         for cell_x in 0..frame.width / 2 {
@@ -112,7 +113,8 @@ fn boot_reaches_firmware_screen() {
     println!("screen-ram bytes non-default: {}", touched);
     assert!(touched > 0, "firmware never wrote to screen RAM");
 
-    let frame = renderer::render(&runtime.components.mem, ga, &runtime.components.crtc);
+    let mut frame = cpc_emu::video::Frame::new(1, 1);
+    runtime.components.video.present(&mut frame);
     let mut distinct = std::collections::HashSet::new();
     for y in 0..frame.height {
         for x in 0..frame.width {

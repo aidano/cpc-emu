@@ -2,10 +2,12 @@
 // consumed by pluggable display backends (terminal, Slint window, ...).
 
 pub mod gate_array;
-pub mod renderer;
+pub mod canvas;
 pub mod terminal;
 #[cfg(feature = "gui")]
 pub mod slint_backend;
+#[cfg(feature = "gui")]
+pub mod screenshot;
 
 pub use gate_array::GateArray;
 

@@ -1,5 +1,8 @@
 export component CpcWindow inherits Window {
-    title: "CPC Emu";
+    // The window title is dynamic so the host backend can flash transient
+    // messages into it (screenshot outcomes); set-title-text is the knob.
+    in-out property <string> title-text: "CPC Emu";
+    title: root.title-text;
     width: 1280px;
     height: 800px;
 

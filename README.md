@@ -30,6 +30,69 @@ Options:
 - `--no-joystick` — disable USB gamepad support entirely.
 - `--no-joy-keys` — keep the joystick ports but stop the gamepad from
   driving the guest keyboard.
+- `--screenshot-dir <DIR>` — where Ctrl+S writes screenshots
+  (default: `/tmp`).
+
+### Hotkeys (window mode)
+
+All Ctrl-modified keys are intercepted by the host and never reach the
+guest: Ctrl+P pause/resume, Ctrl+R cold reset, Ctrl+M mute, Ctrl+F
+fullscreen, Ctrl+S screenshot (saves the current display frame as
+`cpc-emu-YYYYMMDD-HHMMSS.png` — the window title confirms where), and
+Ctrl+Q quit.
+
+## Swift package (iOS app)
+
+The same core ships as a Swift package for the iOS app: the portable
+emulation core (built `--no-default-features --features ffi`, so no Slint,
+cpal or gilrs) compiled into an XCFramework, with UniFFI-generated Swift
+bindings over the host seams in `src/ffi.rs` (start/stop, key events, frame
+drain, audio-sample drain, disc swap).
+
+```
+./build-spm.sh          # regenerates CpcEmu/ (bindings + XCFramework)
+```
+
+`CpcEmu/` is fully generated and gitignored — run the script once after
+cloning, and after every change to the Rust core or the FFI surface. An
+Xcode project consumes it as a local path dependency (`Add Package
+Dependency… → Add Local… → CpcEmu/`) and imports `CpcEmu`. The package
+keeps a macOS arm64 slice so the bridge can be smoke-tested without Xcode:
+
+```
+# in any scratch SwiftPM executable depending on the local package
+emu = try CpcEmulator(rom: romData, expansionRom: amsdosData, disk: nil)
+emu.start(sampleRate: 44100)
+let frame = emu.readFrame()        // 640×400 RGBA8
+let samples = emu.readAudio(maxSamples: 4096)  // mono f32
+```
+
+### iOS app
+
+`ios/` holds a SwiftUI app (XcodeGen project). Regenerate the package, then
+the project, then build/run from Xcode as usual:
+
+```
+./build-spm.sh                # CpcEmu/ package (bindings + XCFramework)
+cd ios && xcodegen generate   # CpcApp.xcodeproj (gitignored, generated)
+open CpcApp.xcodeproj
+```
+
+The app starts on a boot panel: pick the OS ROM (16K or 32K OS+BASIC),
+optionally an AMSDOS ROM for the disc interface, then run — or, when the
+app bundles the firmware images (copied from `roms/` by `build-spm.sh`),
+it boots the 6128 straight away. AMSDOS handling mirrors the desktop CLI
+exactly: a bundled AMSDOS is auto-fitted into upper ROM slot 7 only for
+664/6128-class OS images (the (c) 1985 marker), while a ROM picked
+explicitly is always fitted. Picked files are persisted as
+security-scoped bookmarks, so the next launch boots the same setup.
+While running: a disc picker (inserts `.dsk` images at runtime through
+the `Input` channel), eject, cold reset, pause, and an on-screen CPC
+keyboard + virtual joystick (cursor keys + Space fire) wired through the
+guest keyboard.
+
+Note on signing: the project is generated with `DEVELOPMENT_TEAM` empty —
+set your team in Xcode before building for a device.
 
 ### Sound
 
@@ -119,3 +182,20 @@ cargo test --test boot -- --ignored --nocapture         # full boot to READY (ne
   (`C9D6`) that isn't dispatched yet, because the RAM jumpblock/RST-08h event
   table is still half-initialised when the ROM walk installs AMSDOS. The port
   of the frame-fly event machinery is the next investigation.
+- The video canvas is painted scanline by scanline during execution, so
+  mid-frame mode/palette/base programming renders line-accurately. Gryzor's
+  title screen now renders correctly (sprites, raster logo, palette bands). Its in-game screen still degrades: the game
+  reconfigures its display bands from the firmware's frame-fly event, and
+  until that machinery is ported the bands land at shifted raster positions.
+
+## CPU coverage
+
+The full ED block-I/O family is implemented with hardware-accurate
+semantics — INI/IND/OUTI/OUTD and their repeat forms (the transfer loops
+inside AMSDOS and commercial disc loaders, e.g. Gryzor), including the
+NMOS flag quirks (N from the data's bit 7, H/C from the bus-address
+leak, the parity-of-B+k P/V behavior) and the undocumented `ED 70`
+(IN F,(C)) / `ED 71` (OUT (C),0). An opcode the emulator does not
+implement aborts the process loudly, logging the opcode and the
+instruction's PC (`Unimplemented instruction: ED AB at PC=0x...`); on
+iOS that abort produces a real crash report for diagnosis.

@@ -8,12 +8,15 @@ use super::{alu, AluOp, Op, RotOp, RotTarget};
 
 pub fn execute(op: &Op, components: &mut RuntimeComponents) -> u32 {
     match op {
-        Op::Unimplemented { prefix, opcode } => {
+        Op::Unimplemented { prefix, opcode, at } => {
             match prefix {
-                Some(p) => error!("Unimplemented instruction: {:02X} {:02X}", p, opcode),
-                None => error!("Unimplemented instruction: {:02X}", opcode),
+                Some(p) => error!("Unimplemented instruction: {:02X} {:02X} at PC={:04X}", p, opcode, at),
+                None => error!("Unimplemented instruction: {:02X} at PC={:04X}", opcode, at),
             }
-            std::process::exit(1);
+            // Abort, not exit: a clean exit produces no iOS crash report,
+            // while SIGABRT produces a .ips report with the symbolicated
+            // backtrace on the cpc-emu thread. Always loud, everywhere.
+            std::process::abort();
         }
 
         Op::Nop => 4,
@@ -532,6 +535,37 @@ pub fn execute(op: &Op, components: &mut RuntimeComponents) -> u32 {
         Op::Cpd => block_cp(components, true, false),
         Op::Cpdr => block_cp(components, true, true),
 
+        Op::Ini => block_io(components, true, false, false),
+        Op::Ind => block_io(components, true, true, false),
+        Op::Outi => block_io(components, false, false, false),
+        Op::Outd => block_io(components, false, true, false),
+        Op::Inir => block_io(components, true, false, true),
+        Op::Indr => block_io(components, true, true, true),
+        Op::Otir => block_io(components, false, false, true),
+        Op::Otdr => block_io(components, false, true, true),
+
+        // ED 70: IN F,(C) — the port value drives the flags exactly like
+        // IN r,(C) (S/Z/X from the value, parity, carry preserved, H and
+        // N clear); the value itself is discarded.
+        Op::InFC => {
+            let port = components.registers.get16(R16::BC);
+            let value = components.port_in(port);
+            let f = &mut components.registers.f;
+            let mut flags = (f.get() & FlagsRegister::CARRY)
+                | (value & (FlagsRegister::FLAG_X1 | FlagsRegister::FLAG_X2));
+            if alu::parity(value) { flags |= FlagsRegister::PARITY_OVERFLOW; }
+            if value & 0x80 != 0 { flags |= FlagsRegister::SIGN; }
+            if value == 0 { flags |= FlagsRegister::ZERO; }
+            f.set(flags);
+            12
+        }
+        // ED 71: OUT (C),0 — writes zero to the port.
+        Op::OutC0 => {
+            let port = components.registers.get16(R16::BC);
+            components.port_out(port, 0);
+            12
+        }
+
         // ---- base IO ----
         Op::InAN(n) => {
             let a = components.registers.get8(R8::A);
@@ -733,3 +767,123 @@ fn block_cp(components: &mut RuntimeComponents, decrement: bool, repeat: bool) -
     }
     cycles
 }
+
+/// The INI/IND/OUTI/OUTD family: one iteration (16 T-cycles) or, in the
+/// repeat forms, one iteration per byte until B wraps to zero (+21 cycles
+/// each, like the LD/CP block family). The interrupt-yield semantics are
+/// the same as block_ld/block_cp: the op re-enters itself across the
+/// gate array's interrupt boundary so a long INIR can never starve it.
+///
+/// Semantics are the real CPC's NMOS Z80 behavior:
+/// - IN: the input bus carries the *pre-decrement* B; OUT: B is
+///   decremented *before* the write, so the bus carries B-1.
+/// - S/Z/X from B after the decrement; N from the data's bit 7 (Zilog's
+///   datasheet claims N=1; the silicon copies bit 7 of the value).
+/// - H and C are set together from bit 8 of the WZ bus value: (C±1)+data,
+///   where the ±1 follows the pointer direction (C+1 for INI/OUTI,
+///   C-1 for IND/OUTD) — the Z80's internal increment/decrement of the
+///   bus address leaks into the flags.
+/// - P/V is not merely "B != 0": it is the parity of B + k, computed with
+///   the three tables below.
+fn block_io(components: &mut RuntimeComponents, is_input: bool, decrement: bool, repeat: bool) -> u32 {
+    let delta: u16 = if decrement { u16::MAX } else { 1 };
+    let mut cycles: u32 = 16;
+    loop {
+        let bc = components.registers.get16(R16::BC);
+        let hl = components.registers.get16(R16::HL);
+        let c_reg = (bc & 0x00FF) as u8;
+        let b_after = ((bc >> 8) as u8).wrapping_sub(1);
+
+        let (data, port) = if is_input {
+            // The input bus carries the pre-decrement B.
+            let port = bc;
+            (components.port_in(port), port)
+        } else {
+            let data = components.mem.read(hl);
+            // The output bus carries the decremented B.
+            let port = ((b_after as u16) << 8) | (bc & 0x00FF);
+            (data, port)
+        };
+
+        if is_input {
+            components.mem.write(hl, data);
+        } else {
+            components.port_out(port, data);
+        }
+        components.registers.set8(R8::B, b_after);
+        components.registers.set16(R16::HL, hl.wrapping_add(delta));
+
+        // Flags: the k value drives H/C; the ±1 on C follows the pointer
+        // direction, before the data is added.
+        let c_bus = if decrement { c_reg.wrapping_sub(1) } else { c_reg.wrapping_add(1) };
+        let k = c_bus as u16 + data as u16;
+        let f = &mut components.registers.f;
+        let mut flags = b_after & (FlagsRegister::SIGN | FlagsRegister::FLAG_X1 | FlagsRegister::FLAG_X2);
+        if b_after == 0 { flags |= FlagsRegister::ZERO; }
+        if data & 0x80 != 0 { flags |= FlagsRegister::ADD_SUBTRACT; }
+        if k & 0x100 != 0 { flags |= FlagsRegister::HALF_CARRY | FlagsRegister::CARRY; }
+        // P/V: parity of B + k. The tables give the parity contribution of
+        // k's low bits (the carry into bit 2 from (C±1)+data); the low
+        // bits of C, k and B are folded in by XOR — parity of a sum is the
+        // XOR of its terms' parities.
+        let k_low_table = if decrement { DREP_TMP1 } else { IREP_TMP1 };
+        if (k_low_table[(c_reg & 3) as usize][(data & 3) as usize]
+            ^ BREG_TMP2[b_after as usize]
+            ^ ((c_reg >> 2) & 1)
+            ^ ((data >> 2) & 1)) & 1
+            != 0
+        {
+            flags |= FlagsRegister::PARITY_OVERFLOW;
+        }
+        f.set(flags);
+
+        if !repeat || b_after == 0 {
+            break;
+        }
+        cycles += 21;
+        if block_should_yield(components, cycles) {
+            components.registers.pc.set(components.registers.pc.get().wrapping_sub(2));
+            return cycles;
+        }
+    }
+    cycles
+}
+
+/// Parity contribution of (C+1)+data's low bits, for INI/OUTI (indexed by
+/// [C.1-0][data.1-0]); values matching the real NMOS silicon.
+static IREP_TMP1: [[u8; 4]; 4] = [
+    [0, 0, 1, 0],
+    [0, 1, 0, 1],
+    [1, 0, 1, 1],
+    [0, 1, 1, 0],
+];
+
+/// Parity contribution of (C-1)+data's low bits, for IND/OUTD; values
+/// matching the real NMOS silicon.
+static DREP_TMP1: [[u8; 4]; 4] = [
+    [0, 1, 0, 0],
+    [1, 0, 0, 1],
+    [0, 0, 1, 0],
+    [0, 1, 0, 1],
+];
+
+/// B-register parity term for all eight block-IO opcodes (indexed by the
+/// B value *after* the decrement); values matching the real NMOS silicon.
+static BREG_TMP2: [u8; 256] = [
+    0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1,
+    0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0,
+    1, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0,
+    1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1,
+    0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0,
+    1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1,
+    0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1,
+    0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0,
+    1, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0,
+    1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1,
+    0, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1,
+    0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0,
+    1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1,
+    0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0,
+    1, 1, 0, 0, 1, 0, 1, 1, 0, 0, 1, 1, 0, 1, 0, 0,
+    1, 0, 1, 1, 0, 1, 0, 0, 1, 1, 0, 0, 1, 0, 1, 1,
+];

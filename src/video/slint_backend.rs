@@ -9,6 +9,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -17,6 +18,7 @@ use std::time::Duration;
 
 use i_slint_backend_winit::winit::window::Fullscreen;
 use i_slint_backend_winit::WinitWindowAccessor;
+use log::{error, info};
 use slint::{ComponentHandle, Image, ModelRc, SharedPixelBuffer, Timer, TimerMode, VecModel, Weak};
 
 use crate::audio;
@@ -24,7 +26,7 @@ use crate::host::{self, FrameMailbox, Input};
 use crate::joystick::JoyInputs;
 use crate::memory_browser::{page_image, CpcFont, PageView, PAGE_BYTES};
 use crate::runtime::Runtime;
-use crate::video::Frame;
+use crate::video::{self, Frame};
 
 slint::include_modules!();
 
@@ -37,6 +39,7 @@ enum Hotkey {
     Reset,
     Mute,
     Fullscreen,
+    Screenshot,
     Quit,
 }
 
@@ -60,6 +63,7 @@ fn hotkey(text: &str) -> Option<Hotkey> {
         'r' => Some(Hotkey::Reset),
         'm' => Some(Hotkey::Mute),
         'f' => Some(Hotkey::Fullscreen),
+        's' => Some(Hotkey::Screenshot),
         'q' => Some(Hotkey::Quit),
         _ => None,
     }
@@ -135,6 +139,25 @@ fn refresh_memory_browser(
 /// Shared by the main window and the memory browser, whichever is focused.
 type HostCommandDispatch = Rc<dyn Fn(&str, bool)>;
 
+/// How long the screenshot's outcome message stays in the window title.
+const SCREENSHOT_TITLE_FLASH: Duration = Duration::from_secs(2);
+
+/// Shows `message` in the window's title bar for a moment, then restores
+/// the title it had before (read fresh each time, so the .slint default
+/// keeps working). A flash arriving while one is running replaces it
+/// cleanly: the single-shot timer restarts.
+fn flash_title(window: &slint::Weak<CpcWindow>, timer: &Timer, message: String) {
+    let Some(window) = window.upgrade() else { return };
+    let previous = window.get_title_text();
+    window.set_title_text(message.into());
+    let restore_window = window.as_weak();
+    timer.start(TimerMode::SingleShot, SCREENSHOT_TITLE_FLASH, move || {
+        if let Some(window) = restore_window.upgrade() {
+            window.set_title_text(previous.clone());
+        }
+    });
+}
+
 pub fn run(
     runtime: Runtime,
     _audio: Option<audio::AudioOutput>,
@@ -143,6 +166,7 @@ pub fn run(
     font: Option<CpcFont>,
     joy: Option<Arc<JoyInputs>>,
     joy_keys: bool,
+    screenshot_dir: PathBuf,
 ) -> Result<(), slint::PlatformError> {
     let mailbox = Arc::new(FrameMailbox::new(640, 400));
     let (input_tx, input_rx) = mpsc::channel::<Input>();
@@ -217,6 +241,11 @@ pub fn run(
     let hotkey_paused = Arc::clone(&paused);
     let hotkey_fullscreen = Arc::clone(&fullscreen_state);
     let hotkey_window = window.as_weak();
+    let screenshot_mailbox = Arc::clone(&mailbox);
+    // The screenshot's scratch frame, the title flash timer and the
+    // directory are captured by the shared dispatcher below.
+    let screenshot_scratch: Rc<RefCell<Frame>> = Rc::new(RefCell::new(Frame::new(640, 400)));
+    let title_flash = Timer::default();
     let dispatch_tx = command_tx.clone();
     let dispatch_browser_weak = browser_weak.clone();
     let dispatch_browser_view = Rc::clone(&browser_view);
@@ -271,6 +300,31 @@ pub fn run(
                             None
                         });
                     });
+                }
+            }
+            Hotkey::Screenshot => {
+                let result = video::screenshot::take_screenshot(
+                    &screenshot_mailbox,
+                    &mut screenshot_scratch.borrow_mut(),
+                    &screenshot_dir,
+                );
+                match result {
+                    Ok(path) => {
+                        info!("screenshot saved: {}", path.display());
+                        flash_title(
+                            &hotkey_window,
+                            &title_flash,
+                            format!("Screenshot saved: {}", path.display()),
+                        );
+                    }
+                    Err(message) => {
+                        error!("screenshot failed: {message}");
+                        flash_title(
+                            &hotkey_window,
+                            &title_flash,
+                            format!("Screenshot failed: {message}"),
+                        );
+                    }
                 }
             }
             Hotkey::Quit => {
@@ -338,8 +392,8 @@ pub fn run(
 
 #[cfg(test)]
 mod tests {
-    use super::{CpcWindow, MemoryBrowser, Hotkey, hotkey, is_modifier_key};
-    use slint::ComponentHandle;
+    use super::{CpcWindow, MemoryBrowser, Hotkey, flash_title, hotkey, is_modifier_key};
+    use slint::{ComponentHandle, Timer};
     use std::cell::RefCell;
     use std::rc::Rc;
 
@@ -349,18 +403,38 @@ mod tests {
             Hotkey::Reset => "reset",
             Hotkey::Mute => "mute",
             Hotkey::Fullscreen => "fullscreen",
+            Hotkey::Screenshot => "screenshot",
             Hotkey::Quit => "quit",
         })
     }
 
     #[test]
-    fn test_hotkey_letters() {
-        assert_eq!(hotkey_char("p"), Some("pause"));
+    fn test_hotkey_letters() {        assert_eq!(hotkey_char("p"), Some("pause"));
         assert_eq!(hotkey_char("P"), Some("pause"), "capitals must still bind");
         assert_eq!(hotkey_char("r"), Some("reset"));
         assert_eq!(hotkey_char("m"), Some("mute"));
         assert_eq!(hotkey_char("f"), Some("fullscreen"));
+        assert_eq!(hotkey_char("s"), Some("screenshot"));
+        assert_eq!(hotkey_char("S"), Some("screenshot"));
         assert_eq!(hotkey_char("q"), Some("quit"));
+    }
+
+    /// The title flash: the dynamic `title-text` property (bound to the
+    /// window's title in cpc.slint) must accept the flash message. The
+    /// restore timer needs a live event loop, so it is not exercised here —
+    /// the property wiring is what this pins down.
+    #[test]
+    fn test_flash_title_lands_in_the_title_property() {
+        i_slint_backend_testing::init_no_event_loop();
+        let window = CpcWindow::new().unwrap();
+        assert_eq!(window.get_title_text(), "CPC Emu", "the .slint default title");
+        let timer = Timer::default();
+        flash_title(&window.as_weak(), &timer, "Screenshot saved: /tmp/x.png".to_string());
+        assert_eq!(
+            window.get_title_text(),
+            "Screenshot saved: /tmp/x.png",
+            "the flash message replaces the title"
+        );
     }
 
     #[test]

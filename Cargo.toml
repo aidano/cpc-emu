@@ -3,12 +3,24 @@ name = "cpc_emu"
 version = "0.1.0"
 edition = "2021"
 
-# See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
+# The library is the portable emulation core; the staticlib slice is what
+# gets rolled into XCFrameworks for iOS (cdylib can be added later for a
+# hypothetical Android/JNI host).
+[lib]
+name = "cpc_emu"
+crate-type = ["staticlib", "lib"]
+
+# The CLI is a thin host around the library and needs the `cli` feature;
+# builds without it (e.g. the iOS static library) skip the bin entirely.
+[[bin]]
+name = "cpc-emu"
+path = "src/main.rs"
+required-features = ["cli"]
 
 [dependencies]
-clap = { version = "3.1.6", features = ["derive"] }
-env_logger = "0.10.0"
 log = "0.4.17"
+clap = { version = "3.1.6", features = ["derive"], optional = true }
+env_logger = { version = "0.10.0", optional = true }
 slint = { version = "1", optional = true }
 # Same crate slint uses as its desktop backend; a direct dependency gives
 # access to the underlying winit window (WinitWindowAccessor).
@@ -17,15 +29,25 @@ cpal = { version = "0.15", optional = true }
 # Gamepad polling: XInput/DirectInput on Windows, evdev+libudev on Linux,
 # IOKit HID on macOS (all OS-bundled; Linux needs libudev).
 gilrs = { version = "0.11", optional = true }
+# Screenshot PNG encoding for the GUI's Ctrl+S: slint already compiles
+# this exact version internally, so opting in adds no new build cost.
+image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
+# Swift bindings (iOS app): the `ffi` feature adds a UniFFI-proc-macro
+# facade over the host seams; see src/ffi.rs. Version must match the
+# uniffi-bindgen cargo-swift embeds (0.31.x) so the generated Swift matches
+# the scaffolding.
+uniffi = { version = "0.31", optional = true }
 
 [features]
-default = ["gui", "audio", "joystick"]
-gui = ["dep:slint", "dep:i-slint-backend-winit"]
+default = ["cli", "gui", "audio", "joystick"]
+cli = ["dep:clap", "dep:env_logger"]
+gui = ["dep:slint", "dep:i-slint-backend-winit", "dep:slint-build", "dep:image"]
 audio = ["dep:cpal"]
 joystick = ["dep:gilrs"]
+ffi = ["dep:uniffi"]
 
 [build-dependencies]
-slint-build = "1"
+slint-build = { version = "1", optional = true }
 
 [dev-dependencies]
 i-slint-backend-testing = "1.18.0"

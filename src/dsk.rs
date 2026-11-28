@@ -137,16 +137,25 @@ const TYPE_EXTENDED_PREAMBLE: &str = &"EXTENDED CP"; //  00-21 "EXTENDED CPC DSK
 impl DiscInformationBlock {
     fn from_bytes(bytes: &[u8]) -> Result<DiscInformationBlock, &str> {
 
+        // The header block is 0x100 bytes: track data begins at that
+        // offset, so anything shorter can never be a valid image. Checking
+        // up front also keeps every fixed-offset read below in bounds and
+        // keeps a garbage file from panicking the host (an FFI caller like
+        // the iOS app hands over whatever the user picked).
+        if bytes.len() < 0x100 {
+            return Err("truncated DSK: the 256-byte header block is missing");
+        }
+
         // Check the header preamble and ensure it matches one of the two expected headers
         //   "MV - CPCEMU Disk-File\r\nDisk-Info\r\n"
         //   "EXTENDED CPC DSK File\r\nDisk-Info\r\n"
-        let dsk_type: Option<DskType> = match std::str::from_utf8(&bytes[0..0xB]).unwrap() {
-            TYPE_NORMAL_PREAMBLE => Some(DskType::NORMAL),
-            TYPE_EXTENDED_PREAMBLE => Some(DskType::EXTENDED),
+        let dsk_type: Option<DskType> = match std::str::from_utf8(&bytes[0..0xB]) {
+            Ok(TYPE_NORMAL_PREAMBLE) => Some(DskType::NORMAL),
+            Ok(TYPE_EXTENDED_PREAMBLE) => Some(DskType::EXTENDED),
             _ => None
         };
 
-        let creator = std::str::from_utf8(&bytes[0x22..0x2f]).unwrap();
+        let creator = std::str::from_utf8(&bytes[0x22..0x2f]).unwrap_or("");
         let track_count = bytes[0x30];
         let side_count = bytes[0x31];
         let track_size = match u32::from_le_bytes([bytes[0x32], bytes[0x33], 0, 0]) {
@@ -236,13 +245,49 @@ fn debug_print_bytes(bytes: &[u8], max: u32 ) {
 
 impl SectorInfo {
     fn init_from_bytes(track_info_block: &TrackInformationBlock, bytes: &[u8]) -> SectorInfo {
-        SectorInfo { 
-            track_number: bytes[0x0], 
-            side_number: bytes[0x1], 
+        SectorInfo {
+            track_number: bytes[0x0],
+            side_number: bytes[0x1],
             sector_id: bytes[0x2],
             sector_size: bytes[0x3],
             fdc_status_register_1: bytes[0x4],
             fdc_status_register_2: bytes[0x5]
         }
-    }  
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Dsk;
+
+    /// Garbage and truncated files (what an FFI host hands over from a
+    /// user's disc picker) must produce errors, never panics.
+    #[test]
+    fn test_garbage_and_truncated_images_error_out() {
+        for len in [0usize, 3, 0x20, 0x50, 0xFF] {
+            let bytes = vec![0x41u8; len];
+            assert!(Dsk::init_from_bytes(&bytes).is_err(), "{len} bytes must be rejected");
+        }
+        // A full-length header with no valid preamble is rejected too.
+        assert!(Dsk::init_from_bytes(&[0u8; 0x100]).is_err());
+    }
+
+    #[test]
+    fn test_minimal_image_parses() {
+        // Header block (0x100) plus one track (0x300: its own 0x100 block
+        // plus one 512-byte sector).
+        let mut dsk = vec![0u8; 0x400];
+        dsk[..11].copy_from_slice(b"MV - CPCEMU");
+        dsk[0x30] = 1; // track count
+        dsk[0x31] = 1; // side count
+        dsk[0x32] = 0x00; // track size low
+        dsk[0x33] = 0x03; // track size high: 0x0300
+        let tib = 0x100;
+        dsk[tib + 0x15] = 1; // one sector
+        dsk[tib + 0x1A] = 0xC1; // sector R
+        dsk[tib + 0x1B] = 2; // sector N: 128 << 2 = 512 bytes
+        let dsk = Dsk::init_from_bytes(&dsk).expect("a well-formed minimal image parses");
+        let sector = dsk.read_sector(0, 0, 0xC1).expect("the sector must be present");
+        assert_eq!(sector.data.len(), 512);
+    }
 }
