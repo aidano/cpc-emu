@@ -38,8 +38,9 @@ Options:
 All Ctrl-modified keys are intercepted by the host and never reach the
 guest: Ctrl+P pause/resume, Ctrl+R cold reset, Ctrl+M mute, Ctrl+F
 fullscreen, Ctrl+S screenshot (saves the current display frame as
-`cpc-emu-YYYYMMDD-HHMMSS.png` — the window title confirms where), and
-Ctrl+Q quit.
+`cpc-emu-YYYYMMDD-HHMMSS.png` — the window title confirms where),
+Ctrl+D pick a `.dsk` file to swap into drive 0 (the window title
+confirms the load), and Ctrl+Q quit.
 
 ## Swift package (iOS app)
 

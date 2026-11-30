@@ -178,21 +178,9 @@ fn main() -> io::Result<()> {
 
         debug!("loading dsk: {} ...", file_name);
 
-        let f = File::open(file_name)?;
-        let mut reader = BufReader::new(f);
-        let mut buffer = Vec::new();
-
-        match (reader.read_to_end(&mut buffer)) {
-            Ok(bytes) => {
-                debug!("File: read {} bytes\n", bytes);
-                match Dsk::init_from_bytes(buffer.as_slice()) {
-                    Ok(dsk) => disc = Some(dsk),
-                    Err(msg) => error!("Invalid dsk: {}", msg),
-                }
-            },
-            Err(code) =>  {
-                error!("Error reading dsk: {:?}", code);
-            }
+        match Dsk::load(Path::new(file_name)) {
+            Ok(dsk) => disc = Some(dsk),
+            Err(msg) => error!("disc load failed: {}", msg),
         }
     } else {
         debug!("No DSK provided - booting from ROM only");

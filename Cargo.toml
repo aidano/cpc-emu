@@ -32,6 +32,9 @@ gilrs = { version = "0.11", optional = true }
 # Screenshot PNG encoding for the GUI's Ctrl+S: slint already compiles
 # this exact version internally, so opting in adds no new build cost.
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
+# Native file dialogs for the GUI's Ctrl+D disc picker: NSOpenPanel on
+# macOS, IFileOpenDialog on Windows, GTK3 on Linux.
+rfd = { version = "0.18", optional = true }
 # Swift bindings (iOS app): the `ffi` feature adds a UniFFI-proc-macro
 # facade over the host seams; see src/ffi.rs. Version must match the
 # uniffi-bindgen cargo-swift embeds (0.31.x) so the generated Swift matches
@@ -41,7 +44,7 @@ uniffi = { version = "0.31", optional = true }
 [features]
 default = ["cli", "gui", "audio", "joystick"]
 cli = ["dep:clap", "dep:env_logger"]
-gui = ["dep:slint", "dep:i-slint-backend-winit", "dep:slint-build", "dep:image"]
+gui = ["dep:slint", "dep:i-slint-backend-winit", "dep:slint-build", "dep:image", "dep:rfd"]
 audio = ["dep:cpal"]
 joystick = ["dep:gilrs"]
 ffi = ["dep:uniffi"]

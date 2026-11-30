@@ -22,6 +22,7 @@ use log::{error, info};
 use slint::{ComponentHandle, Image, ModelRc, SharedPixelBuffer, Timer, TimerMode, VecModel, Weak};
 
 use crate::audio;
+use crate::dsk::Dsk;
 use crate::host::{self, FrameMailbox, Input};
 use crate::joystick::JoyInputs;
 use crate::memory_browser::{page_image, CpcFont, PageView, PAGE_BYTES};
@@ -40,6 +41,7 @@ enum Hotkey {
     Mute,
     Fullscreen,
     Screenshot,
+    Disk,
     Quit,
 }
 
@@ -64,6 +66,7 @@ fn hotkey(text: &str) -> Option<Hotkey> {
         'm' => Some(Hotkey::Mute),
         'f' => Some(Hotkey::Fullscreen),
         's' => Some(Hotkey::Screenshot),
+        'd' => Some(Hotkey::Disk),
         'q' => Some(Hotkey::Quit),
         _ => None,
     }
@@ -243,9 +246,13 @@ pub fn run(
     let hotkey_window = window.as_weak();
     let screenshot_mailbox = Arc::clone(&mailbox);
     // The screenshot's scratch frame, the title flash timer and the
-    // directory are captured by the shared dispatcher below.
+    // directory are captured by the shared dispatcher below. The timer is
+    // behind an Rc so the disc picker's async result can share it: it must
+    // outlive that future for the flash to reach its restore step (a
+    // dropped Timer stops its pending callbacks), and Timer itself is
+    // neither Clone nor Send.
     let screenshot_scratch: Rc<RefCell<Frame>> = Rc::new(RefCell::new(Frame::new(640, 400)));
-    let title_flash = Timer::default();
+    let title_flash = Rc::new(Timer::default());
     let dispatch_tx = command_tx.clone();
     let dispatch_browser_weak = browser_weak.clone();
     let dispatch_browser_view = Rc::clone(&browser_view);
@@ -327,6 +334,44 @@ pub fn run(
                     }
                 }
             }
+            Hotkey::Disk => {
+                // The native picker runs outside this closure — on macOS as a
+                // completion-handler sheet on the window, on Windows/Linux on
+                // rfd's own thread — so the dispatcher returns immediately
+                // and the result arrives in a future polled by the Slint
+                // event loop. Parsed through the same Dsk::load the --dsk
+                // startup option uses, then handed to the emulation thread
+                // like any disc swap: applied at the next frame boundary,
+                // working while paused or running. A cancelled picker simply
+                // never resolves to a file.
+                let dialog = rfd::AsyncFileDialog::new().add_filter("DSK image", &["dsk"]);
+                let disk_tx = dispatch_tx.clone();
+                let disk_window = hotkey_window.clone();
+                let disk_flash = Rc::clone(&title_flash);
+                let _ = slint::spawn_local(async move {
+                    let Some(file) = dialog.pick_file().await else { return };
+                    let path = file.path().to_owned();
+                    match Dsk::load(&path) {
+                        Ok(dsk) => {
+                            info!("disc loaded: {}", path.display());
+                            let _ = disk_tx.send(Input::InsertDisk(Some(dsk)));
+                            flash_title(
+                                &disk_window,
+                                &disk_flash,
+                                format!("Disc loaded: {}", path.display()),
+                            );
+                        }
+                        Err(message) => {
+                            error!("disc load failed: {message}");
+                            flash_title(
+                                &disk_window,
+                                &disk_flash,
+                                format!("Disc load failed: {message}"),
+                            );
+                        }
+                    }
+                });
+            }
             Hotkey::Quit => {
                 // Hiding the last visible window ends the event loop, so
                 // run() returns and the process unwinds cleanly (emu thread
@@ -404,6 +449,7 @@ mod tests {
             Hotkey::Mute => "mute",
             Hotkey::Fullscreen => "fullscreen",
             Hotkey::Screenshot => "screenshot",
+            Hotkey::Disk => "disk",
             Hotkey::Quit => "quit",
         })
     }
@@ -416,6 +462,8 @@ mod tests {
         assert_eq!(hotkey_char("f"), Some("fullscreen"));
         assert_eq!(hotkey_char("s"), Some("screenshot"));
         assert_eq!(hotkey_char("S"), Some("screenshot"));
+        assert_eq!(hotkey_char("d"), Some("disk"));
+        assert_eq!(hotkey_char("D"), Some("disk"), "capitals must still bind");
         assert_eq!(hotkey_char("q"), Some("quit"));
     }
 

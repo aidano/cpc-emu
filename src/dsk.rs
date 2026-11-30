@@ -5,6 +5,7 @@
 */
 
 use std::fmt;
+use std::path::Path;
 use log::{debug};
 
 #[derive(Debug, Copy, Clone)]
@@ -67,6 +68,13 @@ impl Dsk {
             Err(msg) => Err(msg)
         };
         res
+    }
+
+    /// Reads and parses a dsk file from disk. Shared by the CLI's --dsk
+    /// startup option and the GUI's Ctrl+D disc picker.
+    pub fn load(path: &Path) -> Result<Dsk, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+        Self::init_from_bytes(&bytes).map_err(|msg| format!("{}: {}", path.display(), msg))
     }
 
     /// Looks up a sector by its C/H/R id (the NEC765 command parameters),
@@ -274,8 +282,15 @@ mod tests {
 
     #[test]
     fn test_minimal_image_parses() {
-        // Header block (0x100) plus one track (0x300: its own 0x100 block
-        // plus one 512-byte sector).
+        let dsk = Dsk::init_from_bytes(&minimal_image_bytes())
+            .expect("a well-formed minimal image parses");
+        let sector = dsk.read_sector(0, 0, 0xC1).expect("the sector must be present");
+        assert_eq!(sector.data.len(), 512);
+    }
+
+    /// The smallest valid image: a 0x100 header plus one track with one
+    /// 512-byte sector at C/H/R 0/0/0xC1.
+    fn minimal_image_bytes() -> Vec<u8> {
         let mut dsk = vec![0u8; 0x400];
         dsk[..11].copy_from_slice(b"MV - CPCEMU");
         dsk[0x30] = 1; // track count
@@ -286,8 +301,39 @@ mod tests {
         dsk[tib + 0x15] = 1; // one sector
         dsk[tib + 0x1A] = 0xC1; // sector R
         dsk[tib + 0x1B] = 2; // sector N: 128 << 2 = 512 bytes
-        let dsk = Dsk::init_from_bytes(&dsk).expect("a well-formed minimal image parses");
+        dsk
+    }
+
+    /// `Dsk::load` — the shared file-loading entry point behind the CLI's
+    /// --dsk option and the GUI's Ctrl+D disc picker — runs the same parser
+    /// over the file's bytes.
+    #[test]
+    fn test_load_reads_a_file_from_disk() {
+        let path =
+            std::env::temp_dir().join(format!("cpc-emu-dsk-load-{}.dsk", std::process::id()));
+        std::fs::write(&path, minimal_image_bytes()).expect("fixture write");
+        let loaded = Dsk::load(&path);
+        let _ = std::fs::remove_file(&path);
+        let dsk = loaded.expect("a well-formed image file loads");
         let sector = dsk.read_sector(0, 0, 0xC1).expect("the sector must be present");
         assert_eq!(sector.data.len(), 512);
+    }
+
+    /// Load failures — a missing file and unparsable content — are
+    /// `Err`s carrying the path and the parse message, never panics.
+    #[test]
+    fn test_load_reports_missing_and_bad_files() {
+        let missing = std::env::temp_dir().join("cpc-emu-dsk-no-such-file.dsk");
+        let _ = std::fs::remove_file(&missing);
+        let err = Dsk::load(&missing).expect_err("missing files must be rejected");
+        assert!(err.contains(&missing.display().to_string()), "{err}");
+
+        let bad = std::env::temp_dir().join(format!("cpc-emu-dsk-bad-{}.dsk", std::process::id()));
+        // Full-length header with no valid preamble: the parse-error branch.
+        std::fs::write(&bad, [0u8; 0x100]).expect("fixture write");
+        let err = Dsk::load(&bad);
+        let _ = std::fs::remove_file(&bad);
+        let err = err.expect_err("garbage content must be rejected");
+        assert!(err.contains("Invalid Dsk format"), "{err}");
     }
 }
