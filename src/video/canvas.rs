@@ -18,10 +18,17 @@ use super::hardware_color;
 use super::GateArray;
 
 /// Border margin around the display window in the presented picture (the
-/// standard emulator visible-screen constants: 4 characters each side, and
-/// the 312-line raster cropped to 270 shows ~21 lines top and bottom).
+/// standard emulator visible-screen constants: 4 characters each side).
 const BORDER_CHARS: u32 = 4;
-const BORDER_LINES: u32 = 21;
+/// Border lines shown above and below the display window: a real monitor's
+/// visible picture is a fixed 272-line window (36 border lines + the 200
+/// standard display lines + 36 more) cut out of the 312-line raster, hiding
+/// the ~40 blanking lines around the vsync. The border rows above the
+/// window are the ones the beam paints just before it wraps to the frame's
+/// first scanline.
+const BORDER_LINES: u32 = 36;
+/// The monitor's visible picture height in raster lines.
+const PICTURE_LINES: u32 = 272;
 
 /// The two-frame canvas pair plus the statistics the present step needs to
 /// crop the picture.
@@ -36,6 +43,11 @@ pub struct Video {
     /// present between run budgets, by which time the drawing side has
     /// already moved on.
     display_stats: (u32, Option<u32>, u32),
+    /// Diagnostic: the drawing frame's per-scanline video state (line,
+    /// mode, displayed chars, word base, page, display-window flag),
+    /// cleared at each frame wrap. Bounded by the raster height; raster
+    /// debugging reads it after a frame completes.
+    pub per_line_trace: Vec<(u32, u8, u32, u16, u16, bool)>,
     /// The widest displayed window seen in the frame being drawn (chars).
     max_r1: u32,
     /// First/last displayed raster line of the frame being drawn.
@@ -50,6 +62,7 @@ impl Default for Video {
             front: 0,
             geometry: LatchedGeometry::default(),
             display_stats: (1, None, 0),
+            per_line_trace: Vec::new(),
             max_r1: 0,
             first_vdisp: None,
             last_vdisp: 0,
@@ -64,6 +77,7 @@ impl Video {
     /// geometry.
     pub fn begin_frame(&mut self, geometry: LatchedGeometry) {
         self.display_stats = (self.max_r1, self.first_vdisp, self.last_vdisp);
+        self.per_line_trace.clear();
         self.front = 1 - self.front;
         self.geometry = geometry;
         self.max_r1 = 0;
@@ -102,8 +116,8 @@ impl Video {
     ) {
         let _ = char_row;
         #[cfg(test)]
-        if line_index == 0 || line_index == 24 || line_index == 160 {
-            eprintln!("PAINT line={} page={:04X} base={:03X} r1={} vdisp={} mode={} scanline={}", line_index, page, base_word, r1, vdisp, ga.mode, raster_line);
+        if line_index == 0 {
+            eprintln!("PAINT0 line0 page={:04X} base={:03X} r1={} vdisp={} mode={} scan={}", page, base_word, r1, vdisp, ga.mode, raster_line);
         }
         let canvas = &mut self.canvases[1 - self.front];
         let height = canvas.height as u32;
@@ -116,8 +130,11 @@ impl Video {
             self.first_vdisp.get_or_insert(line_index);
             self.last_vdisp = line_index;
         }
+        if self.per_line_trace.len() <= 1024 {
+            self.per_line_trace.push((line_index, ga.mode, r1, base_word, page, vdisp));
+        }
         let border_color = hardware_color(ga.border);
-        let width = canvas.width as u32;
+        let mut width = canvas.width as u32;
         if !vdisp {
             for x in 0..width {
                 canvas.set_pixel(x as u16, y, border_color);
@@ -131,10 +148,35 @@ impl Video {
             _ => 8,
         };
         let span = 8 / ppb; // grid px per logical px
-        // The window is r1 characters = r1 × 16 grid pixels, centred in the
-        // raster the way a monitor centres the picture on HSYNC.
+        // The window is r1 characters = r1 × 16 grid pixels, starting at the
+        // frame's fixed left margin (every scanline begins at the same
+        // HSYNC-relative position, so mixed-width bands align on their left
+        // edges; wider lines extend right).
         let window_px = r1 * 16;
-        let window_left = (width - window_px) / 2;
+        let window_left = BORDER_CHARS * 16;
+        // The canvas must hold the window plus the border margins the
+        // presentation crops with.
+        let needed_width = (r1 + 2 * BORDER_CHARS) * 16;
+        if needed_width > width {
+            // The line outgrew the canvas (the game enlarged R0/R1 after the
+            // frame's geometry was latched): grow the drawing canvas,
+            // preserving the painted rows left-aligned and border-filling
+            // their new right edge.
+            let old_w = width as u16;
+            let old_h = canvas.height;
+            let mut grown = super::Frame::new(needed_width as u16, old_h);
+            for row in 0..old_h {
+                let src = row as usize * old_w as usize * 4;
+                let dst = row as usize * needed_width as usize * 4;
+                grown.rgba[dst..dst + old_w as usize * 4]
+                    .copy_from_slice(&canvas.rgba[src..src + old_w as usize * 4]);
+                for x in old_w..needed_width as u16 {
+                    grown.set_pixel(x, row, border_color);
+                }
+            }
+            *canvas = grown;
+            width = needed_width;
+        }
         let ra = raster_line & 7;
         for x in 0..width {
             let local = x as i64 - window_left as i64;
@@ -162,31 +204,35 @@ impl Video {
     /// into `out` (reallocated only when the geometry changes).
     pub fn present(&self, out: &mut super::Frame) {
         let canvas = &self.canvases[self.front];
-        #[cfg(test)]
-        eprintln!("PRESENT front={} dims={}x{} c(256,24)={:02X?} c(328,0)={:02X?} stats={:?}", self.front, canvas.width, canvas.height,
-            if canvas.height > 24 { canvas.pixel(256, 24) } else { (0,0,0) },
-            if canvas.width > 328 { canvas.pixel(328, 0) } else { (0,0,0) },
-            self.display_stats);
         let canvas_chars = (canvas.width as u32) / 16;
         let canvas_h = canvas.height as u32;
 
-        // Crop: the widest window of the frame plus a fixed border margin,
-        // centred; vertically anchored on the displayed rows. The stats are
-        // the completed frame's, frozen at its wrap.
-        let (max_r1, first_vdisp, last_vdisp) = self.display_stats;
+        // Crop: the frame's fixed left margin through the widest window's
+        // right edge plus a border margin; vertically the monitor's fixed
+        // 272-line picture, anchored BORDER_LINES above the window's first
+        // displayed line. The stats are the completed frame's, frozen at its
+        // wrap.
+        let (max_r1, first_vdisp, _last_vdisp) = self.display_stats;
         let window_chars = max_r1.max(1);
+        // The window starts at the frame's fixed left margin (BORDER_CHARS
+        // in), so the crop runs from the canvas's left edge: BORDER_CHARS of
+        // border, the widest window, BORDER_CHARS of border.
         let crop_chars = (window_chars + 2 * BORDER_CHARS).min(canvas_chars);
-        let window_left = (canvas_chars - window_chars) / 2;
-        let crop_left = window_left
-            .saturating_sub(BORDER_CHARS)
-            .min(canvas_chars - crop_chars);
+        let crop_left = 0u32;
         let (crop_top, crop_lines) = if let Some(first) = first_vdisp {
-            let window_lines = last_vdisp - first + 1;
-            let lines = (window_lines + 2 * BORDER_LINES).min(canvas_h);
-            let top = first.saturating_sub(BORDER_LINES).min(canvas_h - lines);
+            // The picture is a fixed-height window regardless of the game's
+            // window size, like a real monitor's blanking: a shorter window
+            // gets more border below, a taller one loses its tail into the
+            // hidden region. The top border lines come from *before* the
+            // window's first line in raster order — which, for a window
+            // starting at the raster's top, are the lines the beam painted
+            // just before the frame wrap — so the crop's top wraps around
+            // the raster boundary.
+            let lines = PICTURE_LINES.min(canvas_h);
+            let top = (first + canvas_h - BORDER_LINES.min(canvas_h)) % canvas_h;
             (top, lines)
         } else {
-            let lines = (2 * BORDER_LINES + 1).min(canvas_h);
+            let lines = PICTURE_LINES.min(canvas_h);
             ((canvas_h.saturating_sub(lines)) / 2, lines)
         };
 
@@ -197,7 +243,8 @@ impl Video {
         }
         let left = (crop_left * 16) as u16;
         for y in 0..out_h {
-            let src = (crop_top + u32::from(y)) as usize * canvas.width as usize * 4
+            let src_line = (crop_top + u32::from(y)) % canvas_h;
+            let src = src_line as usize * canvas.width as usize * 4
                 + left as usize * 4;
             let dst = y as usize * out.width as usize * 4;
             let count = out.width as usize * 4;
@@ -278,9 +325,10 @@ mod tests {
     }
 
     // With the default firmware geometry (R1 = 40) the presented picture is
-    // 768px wide (the 40-char window plus 4 border chars each side, 16 grid
-    // px per char) and the window starts 64px in. The window sits at the top
-    // of the raster, so displayed rows' y coordinates are unchanged.
+    // 768x272 (the 40-char window plus 4 border chars each side, 16 grid px
+    // per char; the window starts 64px in). The window sits at the top of
+    // the raster, so its 36 top border lines wrap around from the raster's
+    // end: displayed raster line L appears at picture y = L + 36.
 
     #[test]
     fn test_mode2_ink_spread_over_scrambled_rows() {
@@ -293,11 +341,11 @@ mod tests {
         run_frames(&mut runtime, 2);
 
         let frame = present(&runtime);
-        assert_eq!((frame.width, frame.height), (768, 242));
-        assert_eq!(frame.pixel(64, 0), (0x00, 0xFF, 0x00));
-        assert_eq!(frame.pixel(703, 1), (0x00, 0xFF, 0x00));
+        assert_eq!((frame.width, frame.height), (768, 272));
+        assert_eq!(frame.pixel(64, 36), (0x00, 0xFF, 0x00));
+        assert_eq!(frame.pixel(703, 37), (0x00, 0xFF, 0x00));
         // Scanline 2 untouched: paper — and the left border column is border.
-        assert_eq!(frame.pixel(64, 2), (0x00, 0x00, 0x00));
+        assert_eq!(frame.pixel(64, 38), (0x00, 0x00, 0x00));
         assert_eq!(frame.pixel(0, 0), (127, 127, 127), "border colour 0x00 renders grey (not black)");
     }
 
@@ -308,9 +356,9 @@ mod tests {
         runtime.components.mem.write(0xC000, 0b0001_0000);
         run_frames(&mut runtime, 2);
         let frame = present(&runtime);
-        assert_eq!(frame.pixel(66, 0), (0x00, 0x00, 0x00));
-        assert_eq!(frame.pixel(67, 0), (0x00, 0xFF, 0x00));
-        assert_eq!(frame.pixel(68, 0), (0x00, 0x00, 0x00));
+        assert_eq!(frame.pixel(66, 36), (0x00, 0x00, 0x00));
+        assert_eq!(frame.pixel(67, 36), (0x00, 0xFF, 0x00));
+        assert_eq!(frame.pixel(68, 36), (0x00, 0x00, 0x00));
     }
 
     #[test]
@@ -328,10 +376,10 @@ mod tests {
         run_frames(&mut runtime, 2);
         let frame = present(&runtime);
         // Mode 1 logical pixels span 2 grid px each.
-        assert_eq!(frame.pixel(64, 0), (0x00, 255, 0x00));
-        assert_eq!(frame.pixel(66, 0), (0x00, 0x00, 127));
-        assert_eq!(frame.pixel(68, 0), (255, 0x00, 0x00));
-        assert_eq!(frame.pixel(70, 0), (0x00, 0x00, 0x00));
+        assert_eq!(frame.pixel(64, 36), (0x00, 255, 0x00));
+        assert_eq!(frame.pixel(66, 36), (0x00, 0x00, 127));
+        assert_eq!(frame.pixel(68, 36), (255, 0x00, 0x00));
+        assert_eq!(frame.pixel(70, 36), (0x00, 0x00, 0x00));
     }
 
     #[test]
@@ -346,10 +394,10 @@ mod tests {
         runtime.components.mem.write(0xC000, 0b1001_0110);
         run_frames(&mut runtime, 2);
         let frame = present(&runtime);
-        assert_eq!((frame.width, frame.height), (768, 242));
+        assert_eq!((frame.width, frame.height), (768, 272));
         // Mode 0 logical pixels span 4 grid px each.
-        assert_eq!(frame.pixel(64, 0), (255, 0x00, 0x00));
-        assert_eq!(frame.pixel(68, 0), (0x00, 0xFF, 0x00));
+        assert_eq!(frame.pixel(64, 36), (255, 0x00, 0x00));
+        assert_eq!(frame.pixel(68, 36), (0x00, 0xFF, 0x00));
     }
 
     #[test]
@@ -368,9 +416,9 @@ mod tests {
         run_frames(&mut runtime, 2);
 
         let frame = present(&runtime);
-        assert_eq!(frame.pixel(64, 0), (0x00, 0xFF, 0x00));
+        assert_eq!(frame.pixel(64, 36), (0x00, 0xFF, 0x00));
         // Row 1 renders from the scrolled base 0xC0A0, not from 0xC000.
-        assert_eq!(frame.pixel(64, 8), (0x00, 0x00, 0x00));
+        assert_eq!(frame.pixel(64, 44), (0x00, 0x00, 0x00));
     }
 
     #[test]
@@ -389,30 +437,31 @@ mod tests {
         run_frames(&mut runtime, 2);
 
         let frame = present(&runtime);
-        assert_eq!((frame.width, frame.height), (640, 242));
-        assert_eq!(frame.pixel(64, 24), (0x00, 0xFF, 0x00));
-        assert_eq!(frame.pixel(572, 24), (0x00, 0xFF, 0x00));
+        assert_eq!((frame.width, frame.height), (640, 272));
+        assert_eq!(frame.pixel(64, 60), (0x00, 0xFF, 0x00));
+        assert_eq!(frame.pixel(572, 60), (0x00, 0xFF, 0x00));
         // Scanline 1 of row 3 comes from 0x800 further on.
-        assert_eq!(frame.pixel(64, 25), (0x00, 0x00, 0x00));
+        assert_eq!(frame.pixel(64, 61), (0x00, 0x00, 0x00));
         // The next char row starts one 0x40 stride later, not 0x50.
         for x_byte in 0..0x40 {
             runtime.components.mem.write(0xC000 + 4 * 0x40 + x_byte, 0xFF);
         }
         run_frames(&mut runtime, 1);
         let frame = present(&runtime);
-        assert_eq!(frame.pixel(64, 32), (0x00, 0xFF, 0x00));
+        assert_eq!(frame.pixel(64, 68), (0x00, 0xFF, 0x00));
     }
 
     #[test]
     fn test_r6_limits_window_height() {
         // R6 = 24 displays 24 character rows: 192 scanlines (Cybernoid II's
-        // window); the crop keeps 21 border lines above and below.
+        // window). The picture keeps its fixed 272-line height: 36 border
+        // lines above, 44 below — like a real monitor's fixed blanking.
         let mut runtime = runtime_with(2, 0x12);
         runtime.components.crtc.reg_select = 6;
         runtime.components.crtc.write_register(24);
         run_frames(&mut runtime, 2);
         let frame = present(&runtime);
-        assert_eq!((frame.width, frame.height), (768, 234));
+        assert_eq!((frame.width, frame.height), (768, 272));
     }
 
     #[test]
@@ -436,13 +485,13 @@ mod tests {
         run_frames(&mut runtime, 2);
 
         let frame = present(&runtime);
-        assert_eq!(frame.pixel(560, 0), (0x00, 0x00, 0x00)); // word 0x3FF
-        assert_eq!(frame.pixel(576, 0), (0x00, 0xFF, 0x00)); // word 0x400 -> 0xC000
+        assert_eq!(frame.pixel(560, 36), (0x00, 0x00, 0x00)); // word 0x3FF
+        assert_eq!(frame.pixel(576, 36), (0x00, 0xFF, 0x00)); // word 0x400 -> 0xC000
         // Row 1's word base 0x408 wraps too: its first bytes come from 0xC010.
         runtime.components.mem.write(0xC010, 0xFF);
         run_frames(&mut runtime, 1);
         let frame = present(&runtime);
-        assert_eq!(frame.pixel(64, 8), (0x00, 0xFF, 0x00));
+        assert_eq!(frame.pixel(64, 44), (0x00, 0xFF, 0x00));
     }
 
     #[test]
@@ -457,7 +506,7 @@ mod tests {
         }
         run_frames(&mut runtime, 2);
         let frame = present(&runtime);
-        assert_eq!(frame.pixel(64, 0), (0x00, 0xFF, 0x00), "screen RAM must render, not ROM bytes");
+        assert_eq!(frame.pixel(64, 36), (0x00, 0xFF, 0x00), "screen RAM must render, not ROM bytes");
     }
 
     #[test]
@@ -471,7 +520,7 @@ mod tests {
         runtime.components.mem.set_ram_config(0xC2);
         run_frames(&mut runtime, 2);
         let frame = present(&runtime);
-        assert_eq!(frame.pixel(64, 0), (0x00, 0xFF, 0x00), "screen RAM must render, not the paged bank");
+        assert_eq!(frame.pixel(64, 36), (0x00, 0xFF, 0x00), "screen RAM must render, not the paged bank");
     }
 
     // ---- mid-frame reprogramming: the reason the canvas exists ----
@@ -496,13 +545,13 @@ mod tests {
 
         let frame = present(&runtime);
         // Scanline 0 (mode 2): 0xFF = pen 1 = royal blue.
-        assert_eq!(frame.pixel(64, 0), (0x00, 0x00, 127));
+        assert_eq!(frame.pixel(64, 36), (0x00, 0x00, 127));
         // Scanline 160 (row 20, second half: mode 0): 0xFF = pen 9 = green,
         // with mode 0's 4-px-wide logical pixels.
-        assert_eq!(frame.pixel(64, 160), (0x00, 0xFF, 0x00));
-        assert_eq!(frame.pixel(68, 160), (0x00, 0xFF, 0x00));
+        assert_eq!(frame.pixel(64, 196), (0x00, 0xFF, 0x00));
+        assert_eq!(frame.pixel(68, 196), (0x00, 0xFF, 0x00));
         // Scanline 168 (row 21, scanline 0 — second half): mode 0.
-        assert_eq!(frame.pixel(64, 168), (0x00, 0xFF, 0x00));
+        assert_eq!(frame.pixel(64, 204), (0x00, 0xFF, 0x00));
     }
 
     #[test]
@@ -525,12 +574,12 @@ mod tests {
         // Finish this frame: it must still render from 0xC000.
         runtime.run_for_cycles(IRQ_PERIOD * 3);
         let frame = present(&runtime);
-        assert_eq!(frame.pixel(64, 0), (0x00, 0x00, 0x00),
+        assert_eq!(frame.pixel(64, 36), (0x00, 0x00, 0x00),
             "the running frame keeps its latched base");
         // The next frame displays the scrolled base.
         run_frames(&mut runtime, 1);
         let frame = present(&runtime);
-        assert_eq!(frame.pixel(64, 0), (0x00, 0xFF, 0x00),
+        assert_eq!(frame.pixel(64, 36), (0x00, 0xFF, 0x00),
             "the next frame latches the new base");
     }
 
@@ -552,7 +601,75 @@ mod tests {
         run_frames(&mut runtime, 1); // a clean frame at yellow border
 
         let frame = present(&runtime);
-        assert_eq!(frame.pixel(200, 0), (0x00, 0xFF, 0x00), "row 0 renders content");
+        assert_eq!(frame.pixel(200, 36), (0x00, 0xFF, 0x00), "row 0 renders content");
         assert_eq!(frame.pixel(200, 30), (255, 255, 0x00), "border lines paint the border colour");
+    }
+}
+
+#[cfg(test)]
+mod growth_tests {
+    use super::super::Frame;
+    use super::Video;
+    use crate::runtime::{Runtime, IRQ_PERIOD};
+
+    /// A game that enlarges R0/R1 mid-frame (after the frame's geometry was
+    /// latched narrow) must grow the drawing canvas instead of overflowing:
+    /// the line simply extends right, the painted rows stay left-aligned,
+    /// and the presentation crops the grown frame without panicking.
+    #[test]
+    fn test_line_wider_than_latched_canvas_grows() {
+        let mut runtime = Runtime::default();
+        // Park the CPU: DI; HALT (no ROM — the reset vector otherwise
+        // marches through RAM and RST-pushes stomp memory).
+        runtime.components.mem.write(0x0000, 0xF3);
+        runtime.components.mem.write(0x0001, 0x76);
+        runtime.components.gate_array.mode = 1;
+        runtime.components.gate_array.pens[0] = 0x14; // black paper
+        runtime.components.gate_array.pens[3] = 0x12; // bright green ink (0xFF = pen 3 in mode 1)
+
+        // Latch a narrow line length: R0 = 31 (32-char raster).
+        runtime.components.crtc.reg_select = 0;
+        runtime.components.crtc.write_register(31);
+        runtime.components.crtc.reg_select = 1;
+        runtime.components.crtc.write_register(32);
+        for _ in 0..2 {
+            runtime.run_for_cycles(IRQ_PERIOD * 6);
+        }
+        // The window fills the latched 32-char canvas; the presentation
+        // grows the canvas to fit its border margins (window + 4 chars
+        // each side).
+        {
+            let frame = {
+                let mut f = Frame::new(1, 1);
+                runtime.components.video.present(&mut f);
+                f
+            };
+            assert_eq!((frame.width, frame.height), (640, 272));
+        }
+
+        // Fill row 10's scanline 0 with ink for the WIDE layout, then
+        // enlarge R0/R1 mid-frame: R0 = 63 (64-char raster), R1 = 40.
+        for x_byte in 0..0x50u16 {
+            runtime.components.mem.write(0xC000 + 10 * 0x50 + x_byte, 0xFF);
+        }
+        runtime.run_for_cycles(IRQ_PERIOD * 3); // half a frame at the old size
+        runtime.components.crtc.reg_select = 0;
+        runtime.components.crtc.write_register(63);
+        runtime.components.crtc.reg_select = 1;
+        runtime.components.crtc.write_register(40);
+        runtime.run_for_cycles(IRQ_PERIOD * 3); // the wider second half
+
+        // Complete the next frame so the display side holds the grown one.
+        runtime.run_for_cycles(IRQ_PERIOD * 6);
+
+        let frame = {
+            let mut f = Frame::new(1, 1);
+            runtime.components.video.present(&mut f);
+            f
+        };
+        // The grown canvas frames the 40-char window with 4 border chars.
+        assert_eq!((frame.width, frame.height), (768, 272));
+        // Row 10's scanline 0: ink, fetched through the wide window's start.
+        assert_eq!(frame.pixel(64, 116), (0x00, 0xFF, 0x00));
     }
 }

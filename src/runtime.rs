@@ -72,10 +72,19 @@ pub struct RuntimeComponents {
     /// base programming, just-in-time sprite draws) appear as the beam
     /// produced them.
     pub video: Video,
-    /// Diagnostic ring of recent I/O port writes (PC, port, value,
-    /// raster line) — the chip-select trail a raster game leaves is
-    /// visible here.
-    pub io_log: Vec<(u16, u16, u8, u32)>,
+    /// Diagnostic ring of recent I/O port accesses (PC, port, value,
+    /// raster line, read?) — the chip-select trail a raster game leaves
+    /// is visible here.
+    pub io_log: Vec<(u16, u16, u8, u32, bool)>,
+    /// Diagnostic: when set, every keyboard-matrix read prints to stderr.
+    pub debug_matrix_trace: bool,
+    /// Diagnostic: the PC each maskable interrupt interrupted (the return
+    /// address pushed at acknowledge time), for cadence forensics.
+    pub last_interrupt_pc: u16,
+    /// Diagnostics: interrupt-assert sources (the 52-line counter wrap and
+    /// the VSYNC+2 reset), for cadence forensics.
+    pub irq_from_line_cross: u32,
+    pub irq_from_vsync_reset: u32,
 }
 
 impl RuntimeComponents {
@@ -93,13 +102,14 @@ impl RuntimeComponents {
         // The drawing canvas starts sized to the CRTC's initial latch.
         let mut video = Video::default();
         video.begin_frame(crtc.latched);
-        RuntimeComponents { mem, registers, address_bus, data_bus, gate_array, ppi, psg, crtc, keyboard, fdc, cycles_since_irq: 0, lines_since_irq: 0, interrupts_ack: 0, last_im2_target: 0, frame_fly_fires: 0, video, io_log: Vec::new() }
+        RuntimeComponents { mem, registers, address_bus, data_bus, gate_array, ppi, psg, crtc, keyboard, fdc, cycles_since_irq: 0, lines_since_irq: 0, interrupts_ack: 0, last_im2_target: 0, frame_fly_fires: 0, video, io_log: Vec::new(), debug_matrix_trace: false, last_interrupt_pc: 0, irq_from_line_cross: 0, irq_from_vsync_reset: 0 }
     }
 
     /// Routes an OUT to the right device. Decode follows the hardware: chips
     /// select on high-byte bit ranges; the RAM configuration
     /// is identified by the written value and can overlap other decodes.
     pub fn port_out(&mut self, port: u16, value: u8) {
+        self.log_io(port, value, false);
         let high = (port >> 8) as u8;
 
         // Gate array: selected when address bits 15-14 are 01 (0x4000-0x7FFF).
@@ -125,11 +135,11 @@ impl RuntimeComponents {
             match high & 3 {
                 0 => {
                     self.crtc.reg_select = value;
-                    self.log_io(port, value);
+                    self.log_io(port, value, false);
                 }
                 1 => {
                     self.crtc.write_register(value);
-                    self.log_io(port, value);
+                    self.log_io(port, value, false);
                 }
                 _ => {}
             }
@@ -156,17 +166,25 @@ impl RuntimeComponents {
     }
 
     /// Routes an IN from the right device.
-    /// Diagnostic ring: I/O port writes with the writing PC and the CRTC's
-    /// raster position.
-    fn log_io(&mut self, port: u16, value: u8) {
+    /// Diagnostic ring: I/O port accesses with the accessing PC and the
+    /// CRTC's raster position.
+    fn log_io(&mut self, port: u16, value: u8, is_read: bool) {
         if self.io_log.len() >= 8192 {
             self.io_log.remove(0);
         }
-        self.io_log.push((self.registers.pc.get(), port, value, self.crtc.raster_line()));
+        self.io_log.push((self.registers.pc.get(), port, value, self.crtc.raster_line(), is_read));
     }
 
     /// Routes an IN from the right device.
     pub fn port_in(&mut self, port: u16) -> u8 {
+        let value = self.port_in_inner(port);
+        self.log_io(port, value, true);
+        value
+    }
+
+    /// The port decode proper (the diagnostic ring wraps it to capture
+    /// reads as well as writes).
+    fn port_in_inner(&mut self, port: u16) -> u8 {
         let high = (port >> 8) as u8;
 
         // CRTC status port (0xBFxx): registers 12-17 readable.
@@ -189,6 +207,21 @@ impl RuntimeComponents {
             let vsync = self.crtc.vsync_active;
             let row = self.keyboard.row(self.ppi.keyboard_line & 0x0F);
             let value = self.ppi.read(high & 3, Some(row), vsync, &self.psg);
+            if self.debug_matrix_trace
+                && self.ppi.last_read_was_matrix
+                && self.crtc.raster_line() < 600
+            {
+                eprintln!(
+                    "MATRIX read line={} value={:02X} row_given={:02X} psg.ctrl={:02X} sel={} reg7={:02X} @ {:04X}",
+                    self.ppi.keyboard_line & 0x0F,
+                    value,
+                    row,
+                    self.psg.control,
+                    self.psg.reg_select,
+                    self.psg.registers[7],
+                    self.registers.pc.get()
+                );
+            }
             // Attribute matrix reads to the reading code: the firmware's
             // scan routine and a game's own polling loop are told apart by
             // their PCs in the once-per-second diagnostics.
@@ -291,6 +324,9 @@ impl Runtime {
         self.components.interrupts_ack = 0;
         self.components.last_im2_target = 0;
         self.components.frame_fly_fires = 0;
+        self.components.last_interrupt_pc = 0;
+        self.components.irq_from_line_cross = 0;
+        self.components.irq_from_vsync_reset = 0;
         self.audio_owed_x = 0;
     }
 
@@ -299,6 +335,7 @@ impl Runtime {
     pub fn step(&mut self) -> u32 {
         self.components.mem.diagnostics_step += 1;
         let pc_before = self.components.registers.pc.get();
+        self.components.mem.watch_pc = pc_before;
 
         let op = instruction_set::decode::decode(&self.components.mem, &mut self.components.registers.pc);
         let pc_after = self.components.registers.pc.get();
@@ -468,16 +505,24 @@ impl Runtime {
     /// cannot occur fewer than 32 scanlines later.
     fn advance_time(&mut self, cycles: u32) {
         self.components.cycles_since_irq += cycles;
-        let lines = self.components.crtc.advance(cycles);
-        // Paint the scanline that just ended onto the drawing canvas, from
-        // live memory with the state in force — then, if this was the
-        // frame's last line, swap the canvases for the new frame.
-        if let Some(line) = self.components.crtc.ended_line.take() {
-            let (mem, ga, video) = (
-                &self.components.mem,
-                &self.components.gate_array,
-                &mut self.components.video,
-            );
+        // The gate array's counters run per scanline boundary, interleaved
+        // with the CRTC's advance: one HSYNC per line, the VSYNC+2 counter
+        // reset two HSYNCs after a VSYNC edge, and the 52-line wrap. Long
+        // instructions (block copies cross many lines at once) must produce
+        // exactly the same cadence as line-granular execution — the
+        // firmware's boot delay and its event machinery both count these
+        // edges, so a chunk-dependent cadence reshuffles the boot order.
+        // The canvas is painted line by line inside the same walk, so the
+        // beam's output during a block copy is painted too.
+        let ga = &mut self.components.gate_array;
+        let lines_since_irq = &mut self.components.lines_since_irq;
+        let cycles_since_irq = &mut self.components.cycles_since_irq;
+        let frame_fly_fires = &mut self.components.frame_fly_fires;
+        let irq_from_line_cross = &mut self.components.irq_from_line_cross;
+        let irq_from_vsync_reset = &mut self.components.irq_from_vsync_reset;
+        let video = &mut self.components.video;
+        let mem = &self.components.mem;
+        self.components.crtc.advance_cb(cycles, &mut |line, vsync_edge, new_geometry| {
             video.render_line(
                 line.line_index,
                 line.char_row,
@@ -489,37 +534,40 @@ impl Runtime {
                 line.base_word,
                 line.r1,
             );
-        }
-        if self.components.crtc.frame_start_flag {
-            self.components.crtc.frame_start_flag = false;
-            let geometry = self.components.crtc.latched;
-            self.components.video.begin_frame(geometry);
-        }
-        self.components.lines_since_irq += lines;
-        if self.components.crtc.take_vsync_start() {
-            self.components.gate_array.vsync_wait = 2;
-        }
-        // The 52-line counter first: a hit asserts INT and restarts the
-        // counter (so a coinciding post-VSYNC check sees the wrapped value).
-        while self.components.lines_since_irq >= IRQ_LINES {
-            self.components.lines_since_irq -= IRQ_LINES;
-            self.components.cycles_since_irq = 0;
-            self.components.gate_array.irq_pending = true;
-        }
-        for _ in 0..lines {
-            if self.components.gate_array.vsync_wait > 0 {
-                self.components.gate_array.vsync_wait -= 1;
-                if self.components.gate_array.vsync_wait == 0 {
-                    let below_32 = self.components.lines_since_irq < 32;
-                    self.components.lines_since_irq = 0;
-                    self.components.cycles_since_irq = 0;
+            if let Some(geometry) = new_geometry {
+                video.begin_frame(geometry);
+            }
+            // The gate array counts one HSYNC per scanline; at 52 it asserts
+            // INT and restarts the counter (so a coinciding post-VSYNC check
+            // sees the wrapped value).
+            *lines_since_irq += 1;
+            if *lines_since_irq >= IRQ_LINES {
+                *lines_since_irq -= IRQ_LINES;
+                *cycles_since_irq = 0;
+                ga.irq_pending = true;
+                *irq_from_line_cross += 1;
+            }
+            // Two HSYNCs after a VSYNC the counter is reset, issuing an
+            // interrupt only when the counter is below 32 (the frame-fly
+            // alignment the firmware relies on). The decrement counts the
+            // edge's own line, matching the bulk semantics this replaces.
+            if vsync_edge {
+                ga.vsync_wait = 2;
+            }
+            if ga.vsync_wait > 0 {
+                ga.vsync_wait -= 1;
+                if ga.vsync_wait == 0 {
+                    let below_32 = *lines_since_irq < 32;
+                    *lines_since_irq = 0;
+                    *cycles_since_irq = 0;
                     if below_32 {
-                        self.components.gate_array.irq_pending = true;
-                        self.components.frame_fly_fires += 1;
+                        ga.irq_pending = true;
+                        *frame_fly_fires += 1;
+                        *irq_from_vsync_reset += 1;
                     }
                 }
             }
-        }
+        });
         if self.components.gate_array.irq_pending {
             self.service_interrupt();
         }
@@ -542,6 +590,7 @@ impl Runtime {
         self.components.lines_since_irq %= 32;
         self.components.cycles_since_irq %= 32 * LINE_T;
         let return_address = registers.pc.get();
+        self.components.last_interrupt_pc = return_address;
         registers.sp.push(&mut self.components.mem, return_address);
         self.components.interrupts_ack += 1;
         match registers.interrupt_mode {

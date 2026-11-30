@@ -6,7 +6,7 @@ import CpcEmu
 /// machine's 50Hz drains the latest frame from the mailbox and publishes it
 /// as a CGImage on the layer. CoreAnimation scales it to the view with
 /// nearest-neighbour filtering — the crisp-pixel look of a real CPC on a
-/// big display. The 640×400 blit per tick is the entire cost; no GPU code.
+/// big display. The 768×272 blit per tick is the entire cost; no GPU code.
 final class ScreenPresenter: UIView {
     private(set) weak var emu: CpcEmulator?
     private var displayLink: CADisplayLink?
@@ -72,7 +72,7 @@ struct ScreenView: UIViewRepresentable {
     func makeUIView(context: Context) -> ScreenPresenter {
         let view = ScreenPresenter()
         view.backgroundColor = .black
-        // Letterbox the 640×400 frame inside whatever space the layout
+        // Letterbox the 768×272 frame inside whatever space the layout
         // gives the view; never stretch it.
         view.layer.contentsGravity = .resizeAspect
         view.layer.magnificationFilter = .nearest

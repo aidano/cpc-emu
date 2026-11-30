@@ -379,7 +379,7 @@ mod tests {
         runtime.audio = Some(producer);
         runtime.components.psg.sample_rate = 44_100;
 
-        let mailbox = Arc::new(FrameMailbox::new(768, 242));
+        let mailbox = Arc::new(FrameMailbox::new(768, 272));
         let (_tx, rx) = mpsc::channel::<Input>();
         let _emu = spawn_emu_thread(
             runtime,
@@ -395,7 +395,7 @@ mod tests {
         // generous so a loaded host cannot flake the test, but a thread
         // that runs unpaced (or not at all) falls far outside them.
         let deadline = Instant::now() + Duration::from_millis(300);
-        let mut display = Frame::new(768, 242);
+        let mut display = Frame::new(768, 272);
         let mut got_frame = false;
         let mut total_samples = 0usize;
         let mut buf = [0f32; 4096];

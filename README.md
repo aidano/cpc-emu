@@ -64,7 +64,7 @@ keeps a macOS arm64 slice so the bridge can be smoke-tested without Xcode:
 # in any scratch SwiftPM executable depending on the local package
 emu = try CpcEmulator(rom: romData, expansionRom: amsdosData, disk: nil)
 emu.start(sampleRate: 44100)
-let frame = emu.readFrame()        // 640×400 RGBA8
+let frame = emu.readFrame()        // 768×272 RGBA8
 let samples = emu.readAudio(maxSamples: 4096)  // mono f32
 ```
 
@@ -177,17 +177,25 @@ cargo test --test boot -- --ignored --nocapture         # full boot to READY (ne
 - Register writes take effect at the next ~5ms audio slice boundary: music
   and firmware beeps are correct, but digidrum-style PCM tricks that
   rewrite registers mid-frame are not cycle-accurate yet.
-- `CAT` reaches the drive-A catalog (the disc-redirect install, the FDC
-  dialogue and the sector transfer all work), but the catalog truncates after
-  the first entry: AMSDOS's motor spin-up wait keys off a frame-fly event
-  (`C9D6`) that isn't dispatched yet, because the RAM jumpblock/RST-08h event
-  table is still half-initialised when the ROM walk installs AMSDOS. The port
-  of the frame-fly event machinery is the next investigation.
-- The video canvas is painted scanline by scanline during execution, so
-  mid-frame mode/palette/base programming renders line-accurately. Gryzor's
-  title screen now renders correctly (sprites, raster logo, palette bands). Its in-game screen still degrades: the game
-  reconfigures its display bands from the firmware's frame-fly event, and
-  until that machinery is ported the bands land at shifted raster positions.
+- Long instructions (block copies) execute atomically between yields: an
+  interrupt that arrives mid-block is taken at the block-op yield boundary,
+  not the exact Z80 instruction end.
+
+## Interrupt / event machinery
+
+The gate array's interrupt counters run per scanline boundary, interleaved
+with the CRTC's advance: one HSYNC per line, a 52-line wrap asserting INT,
+and the VSYNC+2 counter reset issuing the frame-fly interrupt when the
+counter is below 32. Long instructions (block copies crossing many lines at
+once) produce exactly the same cadence as line-granular execution — the
+firmware's boot delay and its frame-fly event machinery both count these
+edges. This is what makes the boot-order-sensitive firmware work: AMSDOS's
+disc operations schedule their motor spin-up and motor-off handlers through
+the firmware's frame-fly event queues (B8B9/B8BB/B8BD), and raster games
+like Gryzor key their per-frame display-band reprogramming off the same
+event stream. The full `CAT` directory listing and Gryzor's in-game
+raster splits both depend on it; `tests/chunk_bisect.rs` asserts the
+cadence stays chunk-independent.
 
 ## CPU coverage
 

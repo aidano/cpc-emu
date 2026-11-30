@@ -49,6 +49,19 @@ pub struct Memory {
     /// Diagnostic: global instruction counter, updated by the runtime and
     /// shown in the per-instruction debug trace.
     pub diagnostics_step: u64,
+    /// Diagnostic: the most recent RAM write (address and value). Probes
+    /// sample it after a step; it is not part of the machine's behaviour.
+    pub last_write_address: u16,
+    pub last_write_value: u8,
+    /// Diagnostic: a write watch. When the window is set, every RAM write
+    /// inside it is logged as (step, pc, address, value) — the boot-time
+    /// trail of a firmware data area (e.g. the fast-ticker event table),
+    /// with the instruction that made each write.
+    pub watch_window: Option<(u16, u16)>,
+    pub write_watch: Vec<(u64, u16, u16, u8)>,
+    /// Diagnostic: the PC of the instruction currently executing (set by
+    /// the runtime each step); attributes logged writes to their writer.
+    pub watch_pc: u16,
 }
 
 impl Memory {
@@ -62,6 +75,11 @@ impl Memory {
             upper_rom_enabled: false,
             upper_rom_number: 0,
             diagnostics_step: 0,
+            last_write_address: 0,
+            last_write_value: 0,
+            watch_window: None,
+            write_watch: Vec::new(),
+            watch_pc: 0,
         }
     }
 
@@ -85,6 +103,13 @@ impl Memory {
     pub fn write(&mut self, address: u16, value: u8) {
         let region = (address >> 14) as usize;
         self.blocks[self.ram_config[region]][(address & 0x3FFF) as usize] = value;
+        self.last_write_address = address;
+        self.last_write_value = value;
+        if let Some((start, end)) = self.watch_window {
+            if address >= start && address <= end {
+                self.write_watch.push((self.diagnostics_step, self.watch_pc, address, value));
+            }
+        }
     }
 
     /// Reads video RAM the way the gate array's video fetch does: always the

@@ -117,14 +117,14 @@ impl CpcEmulator {
         }
         let (input, receiver) = channel::<Input>();
         Ok(Arc::new(CpcEmulator {
-            mailbox: Arc::new(FrameMailbox::new(768, 242)),
+            mailbox: Arc::new(FrameMailbox::new(768, 272)),
             input,
             receiver: Mutex::new(Some(receiver)),
             runtime: Mutex::new(Some(runtime)),
             paused: Arc::new(AtomicBool::new(false)),
             audio: Mutex::new(None),
             thread: Mutex::new(None),
-            frame_scratch: Mutex::new(Frame::new(768, 242)),
+            frame_scratch: Mutex::new(Frame::new(768, 272)),
         }))
     }
 

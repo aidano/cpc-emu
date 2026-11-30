@@ -103,7 +103,7 @@ fn run_terminal(
     joy_keys: bool,
 ) {
     // The emulation runs in its own thread; this loop only presents frames.
-    let mailbox = Arc::new(cpc_emu::host::FrameMailbox::new(768, 242));
+    let mailbox = Arc::new(cpc_emu::host::FrameMailbox::new(768, 272));
     // Terminal mode has no keyboard input path: the sender is dropped and
     // the emulation thread just sees a closed channel. The pad still
     // works — the poller publishes to the shared state and the emulation
@@ -123,7 +123,7 @@ fn run_terminal(
         joy_keys,
     );
     let mut sink = video::terminal::TerminalSink::new(scale);
-    let mut display = video::Frame::new(768, 242);
+    let mut display = video::Frame::new(768, 272);
     loop {
         if mailbox.read_latest(&mut display) {
             sink.present(&display);

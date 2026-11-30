@@ -92,6 +92,9 @@ pub struct Crtc {
     ma_row_start: u16,
     /// Lines elapsed in the current frame (the canvas's y position).
     line_index: u32,
+    /// Diagnostic: the (row, raster) of every VSYNC-start edge, for
+    /// cadence forensics. Capped; drained by probes.
+    pub vsync_edge_log: Vec<(u32, u32)>,
 }
 
 impl Crtc {
@@ -128,6 +131,7 @@ impl Crtc {
             frame_start_flag: false,
             ma_row_start: 0,
             line_index: 0,
+            vsync_edge_log: Vec::new(),
         };
         crtc.latch();
         crtc
@@ -191,12 +195,26 @@ impl Crtc {
 
     /// Advances the CRTC timing by `cycles` T-cycles. Returns the number of
     /// scanline boundaries crossed (the gate array counts one HSYNC falling
-    /// edge per scanline). At most one boundary is crossed per call on every
-    /// path (instructions are far shorter than a line; the halted path is
-    /// bounded to the line end). When a boundary is crossed, `ended_line`
-    /// carries the scanline that just finished — with the video parameters
-    /// the beam saw — and `frame_start_flag` marks a frame restart.
+    /// edge per scanline). When boundaries are crossed, `ended_line` carries
+    /// the LAST scanline that finished — with the video parameters the beam
+    /// saw — and `frame_start_flag` marks a frame restart. Long instructions
+    /// (block copies) cross many boundaries at once; `advance_cb` reports
+    /// every one of them to the caller, which interleaves the gate array's
+    /// per-line counters so the interrupt cadence stays frame-locked no
+    /// matter how the caller chunks machine time.
     pub fn advance(&mut self, cycles: u32) -> u32 {
+        self.advance_cb(cycles, &mut |_, _, _| {})
+    }
+
+    /// The per-line-reporting form of `advance`. `on_line` is called once per
+    /// scanline boundary with the line that just ended, whether the VSYNC
+    /// output rose at that boundary (the frame-fly edge), and — when the
+    /// frame restarted at this boundary — the freshly latched geometry.
+    pub fn advance_cb(
+        &mut self,
+        cycles: u32,
+        on_line: &mut dyn FnMut(&EndedLine, bool, Option<LatchedGeometry>),
+    ) -> u32 {
         let htotal = self.chars_per_line();
         let mut remaining = cycles;
         let mut lines = 0u32;
@@ -238,7 +256,7 @@ impl Crtc {
                     (self.latched.page, self.ma_row_start)
                 };
                 let r1 = self.display_chars();
-                self.ended_line = Some(EndedLine {
+                let line = EndedLine {
                     line_index: ended_index,
                     char_row: ended_row,
                     raster_line: ended_scanline,
@@ -246,7 +264,8 @@ impl Crtc {
                     page,
                     base_word,
                     r1,
-                });
+                };
+                self.ended_line = Some(line.clone());
                 // A char row ended with this boundary: the next row's MA
                 // starts where this row's display stopped.
                 if self.raster_line == 0 {
@@ -272,9 +291,15 @@ impl Crtc {
                 if self.vsync_active {
                     self.vsync_lines_left -= 1;
                 }
-                if self.vsync_active && !was_active {
+                let vsync_edge = self.vsync_active && !was_active;
+                if vsync_edge {
                     self.vsync_start_flag = true;
+                    if self.vsync_edge_log.len() < 256 {
+                        self.vsync_edge_log.push((self.char_row, self.raster_line));
+                    }
                 }
+                let new_geometry = if frame_restarts { Some(self.latched) } else { None };
+                on_line(&line, vsync_edge, new_geometry);
             }
         }
         lines
